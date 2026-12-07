@@ -553,8 +553,7 @@ class GroupTest(unittest.TestCase):
     def test_settings_bulk_effort_and_individual_overrides(self):
         path = "/api/settings"
         with app.database() as db:
-            db.execute("INSERT OR REPLACE INTO preferences VALUES(1,?)",
-                       (json.dumps({"provider": "compatible", "model": "local-model"}),))
+            db.preferences = {"provider": "compatible", "model": "local-model"}
         _, conf = self.api("GET", path)
         self.assertEqual({key: conf[key] for key in engine.REASONING_DEFAULTS}, engine.REASONING_DEFAULTS)
         status, conf = self.api("PUT", path, {"reasoning_effort": "low", "compatible_reply_effort": "high"})
@@ -1012,7 +1011,7 @@ class GroupTest(unittest.TestCase):
         profile = {**self.profiles, "affinity": cfg}
         with app.database() as db:
             self.room = app.create_room(db, profile, "stars")
-            db.execute("INSERT INTO affinities VALUES(?,?,?,?)", (self.room, "lead", 60, json.dumps(existing)))
+            db.rooms[self.room]["affinities"]["lead"] = {"score": 60, "learned": existing}
         answer = group_answer(({"speaker": 1, "delta": 3, "reason": "親切", "actions": [
             {"existing_id": 2}, {"existing_id": 0, "action": "手紙を渡す", "minimum": 45}]}, "ありがとう。"))
         with patch.object(engine, "generate_text", return_value=answer):
@@ -1023,8 +1022,8 @@ class GroupTest(unittest.TestCase):
         fork_mid = self.api("GET", fork_path)[1]["messages"][0]["id"]
         self.assertEqual(self.api("POST", fork_path + "/undo", {"message": fork_mid})[0], 200)
         with app.database() as db:
-            score, learned = db.execute("SELECT score,learned FROM affinities WHERE room=?", (fork,)).fetchone()
-            self.assertEqual((score, list(json.loads(learned).items())), (60, list(existing.items())))
+            current = db.rooms[fork]["affinities"]["lead"]
+            self.assertEqual((current["score"], list(current["learned"].items())), (60, list(existing.items())))
             self.assertEqual(app.room_record(db, self.room)["scores"], {"lead": 63})
         path = "/api/rooms/" + self.room
         self.api("PUT", path, {"character_id": "lead", "character": {"affinity": {**cfg, "initial": 78}}})
@@ -1037,11 +1036,11 @@ class GroupTest(unittest.TestCase):
             older = app.insert_message(db, self.room, "user", "text", "旧形式")
             app.insert_message(db, self.room, "assistant", "text", "旧形式の返事", meta={"speaker_id": "lead",
                 "reply_to": older, "affinity": {"before": 78, "score": 80, "actions": {"本を貸す": 30, "新しい行動": 45}}})
-            db.execute("UPDATE affinities SET score=80,learned=? WHERE room=?", (json.dumps({**existing, "新しい行動": 45}), self.room))
+            db.rooms[self.room]["affinities"]["lead"].update(score=80, learned={**existing, "新しい行動": 45})
         self.assertEqual(self.api("POST", path + "/undo", {"message": older})[0], 200)
         with app.database() as db:
-            score, learned = db.execute("SELECT score,learned FROM affinities WHERE room=?", (self.room,)).fetchone()
-            self.assertEqual((score, json.loads(learned)), (78, existing))
+            current = db.rooms[self.room]["affinities"]["lead"]
+            self.assertEqual((current["score"], current["learned"]), (78, existing))
 
     def test_undo_image_keeps_shared_file_until_last_fork(self):
         path = "/api/rooms/" + self.room
@@ -1139,7 +1138,7 @@ class GroupTest(unittest.TestCase):
             self.room = app.create_room(db, profile, "stars")
             app.insert_message(db, self.room, "assistant", "text", "カイ：カイ：前に来たよ。",
                                meta={"speaker": "カイ", "speaker_id": speaker})
-            db.execute("INSERT INTO affinities VALUES(?,?,?,?)", (self.room, speaker, 62, json.dumps(learned)))
+            db.rooms[self.room]["affinities"][speaker] = {"score": 62, "learned": learned}
 
         parts = ["カ", "イ：カイ", "：「見えるよ」\n", "\n*カイが窓を開ける。*\n", "「灯台はあそこだ」"]
         def respond(base, path, payload, **kwargs):
@@ -1158,9 +1157,8 @@ class GroupTest(unittest.TestCase):
         self.assertEqual(turns[-1]["content"], "「見えるよ」\n\n*カイが窓を開ける。*\n「灯台はあそこだ」")
         self.assertTrue(turns[-1]["meta"]["affinity"]["unavailable"])
         with app.database() as db:
-            score, saved = db.execute("SELECT score,learned FROM affinities WHERE room=? AND speaker=?",
-                                      (self.room, speaker)).fetchone()
-        self.assertEqual((score, json.loads(saved)), (62, learned))
+            current = db.rooms[self.room]["affinities"][speaker]
+        self.assertEqual((current["score"], current["learned"]), (62, learned))
         log, = (app.DATA / "logs").glob("*.log")
         self.assertIn("--- 話者名から復元 ---", log.read_text())
 
@@ -1229,7 +1227,7 @@ class GroupTest(unittest.TestCase):
         (app.DATA / "refs" / (portrait + ".png")).write_bytes(b"portrait")
         profile = {**self.profiles, "reference": portrait, "introduction": "*鐘が鳴る。*", "greeting": "おはよう。",
                    "affinity": {"mode": "auto", "initial": 50, "rules": {}}}
-        learned = json.dumps({"秘密を話す": 68}, ensure_ascii=False)
+        learned = {"秘密を話す": 68}
         with app.database() as db:
             source = app.create_room(db, profile, "observatory")
             user = app.insert_message(db, source, "user", "text", "港へ行こう。")
@@ -1240,7 +1238,7 @@ class GroupTest(unittest.TestCase):
             image = app.DATA / url.lstrip("/")
             image.write_bytes(b"illustration")
             app.insert_message(db, source, "assistant", "image", "この場面", meta={"url": url, "references": [portrait]})
-            db.execute("INSERT INTO affinities VALUES(?,?,?,?)", (source, "lead", 72, learned))
+            db.rooms[source]["affinities"]["lead"] = {"score": 72, "learned": learned}
         src_path = "/api/rooms/" + source
         original = self.api("GET", src_path)[1]
         key = "e" * 32
@@ -1262,7 +1260,7 @@ class GroupTest(unittest.TestCase):
         self.assertEqual(copied[-2]["meta"]["scene_message_ids"], [copied[-3]["id"]])
         self.assertEqual(copied[-1]["meta"], source_messages[-1]["meta"])
         with app.database() as db:
-            self.assertEqual(db.execute("SELECT learned FROM affinities WHERE room=?", (key,)).fetchone()[0], learned)
+            self.assertEqual(db.rooms[key]["affinities"]["lead"]["learned"], learned)
         self.assertEqual(self.api("PUT", fork_path, {"character_id":"lead", "character":{"name":"灯"}})[0], 200)
         with patch.object(engine, "generate_text", return_value=group_answer((2, "分岐先だけの返信"))):
             self.room = key
@@ -1301,7 +1299,7 @@ class GroupTest(unittest.TestCase):
 
     def test_delete_room_scope_and_empty_restart(self):
         with app.database() as db:
-            other = db.execute("SELECT id FROM rooms WHERE id<>?", (self.room,)).fetchone()[0]
+            other = next(rid for rid in db.rooms if rid != self.room)
             def add_image(rid):
                 mid = app.insert_message(db, rid, "user", "request", "海")
                 name = mid + ".png"
@@ -1318,11 +1316,11 @@ class GroupTest(unittest.TestCase):
         with app.database() as db:
             self.assertEqual(app.entries(db, self.room), [])
             self.assertEqual(app.entries(db, other), before)
-            self.assertIsNone(db.execute("SELECT 1 FROM rooms WHERE id=?", (self.room,)).fetchone())
+            self.assertNotIn(self.room, db.rooms)
         app.delete_room(other)
         app.setup()
         with app.database() as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM rooms").fetchone()[0], 0)
+            self.assertEqual(len(db.rooms), 0)
             new_room = app.create_room(db, self.profiles, "stars")
             self.assertEqual(app.room_record(db, new_room)["id"], new_room)
 
@@ -1451,7 +1449,7 @@ class GroupTest(unittest.TestCase):
         directions = "全身を水彩で描いて。\nこちらに手を振る姿。"
         conf = {**settings.defaults(), "model": "portrait-writer", "image_url": "http://localhost:8189"}
         with app.database() as db:
-            db.execute("INSERT OR REPLACE INTO preferences VALUES(1,?)", (json.dumps(conf),))
+            db.preferences = conf
         graphs = []
 
         def service(base, route, body=None, **kwargs):
@@ -1639,7 +1637,7 @@ class GroupTest(unittest.TestCase):
         self.assertEqual(self.api("GET", route)[1], saved)
         # Preferences saved before the switch existed used a non-empty filename to enable LoRA.
         with app.database() as db:
-            db.execute("UPDATE preferences SET value=? WHERE id=1", (json.dumps(options),))
+            db.preferences = options
         self.assertIs(self.api("GET", route)[1]["anima_lora_enabled"], True)
         self.assertEqual(self.api("PUT", route, {"image_engine":"minimax"})[1]["anima_lora"], options["anima_lora"])
 
@@ -1815,7 +1813,7 @@ class GroupTest(unittest.TestCase):
         import json
         with app.database() as db:
             conf = settings.update(settings.defaults(), {"chat_url":os.environ["LUNARIA_ABYSS_TEST_URL"]})
-            db.execute("INSERT OR REPLACE INTO preferences VALUES(1,?)", (json.dumps(conf),))
+            db.preferences = conf
         self.assertTrue(engine.model_names(conf))
         turns = self.wait(app.enqueue(self.room, {"kind":"text","content":"おはよう。","target":"all"})["id"])
         self.assertCountEqual([m["meta"]["speaker"] for m in turns[1:]], ["星乃 澪","カイ","ユイ"])

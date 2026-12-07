@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
 set -eu
 cd -- "$(dirname -- "$0")"
-exec python3 app.py "$@"
+if [[ ! -x .venv/bin/python ]]; then
+    echo 'Run ./setup.sh first to install Lunaria.' >&2
+    exit 1
+fi
+exec .venv/bin/python app.py "$@"

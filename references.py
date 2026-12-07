@@ -48,13 +48,14 @@ def store_png(folder, data):
     ident = hashlib.sha256(data).hexdigest()
     path = folder / (ident + ".png")
     if not path.exists():
-        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
-            tmp = Path(f.name)
-            try:
+        tmp = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=folder, delete=False) as f:
+                tmp = Path(f.name)
                 f.write(data)
-                f.flush()
-                os.replace(tmp, path)
-            finally:
+            os.replace(tmp, path)
+        finally:
+            if tmp is not None:
                 tmp.unlink(missing_ok=True)
     return ident
 

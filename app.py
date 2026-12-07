@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 import argparse
-import contextlib
-import fcntl
+from copy import deepcopy
 import ipaddress
 import json
 import logging
@@ -10,8 +9,6 @@ import os
 import re
 import signal
 import socket
-import sqlite3
-import struct
 import sys
 import threading
 import time
@@ -30,6 +27,7 @@ import affinity
 import profile_import
 from persona import CONTINUE_SCENE, MAX_CHAT_PARTNERS, NARRATION, clean_reply, protagonist_profile, reply_parts
 import settings
+import storage
 import references
 
 ROOT = engine.ROOT
@@ -84,59 +82,38 @@ def now():
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
-@contextlib.contextmanager
-def database():
-    conn = sqlite3.connect(DATA / "lunaria.sqlite3", timeout=15)
-    conn.row_factory = sqlite3.Row
-    try:
-        with conn:
-            yield conn
-    finally:
-        conn.close()
+_store = None
+
+
+def database(*, write=True):
+    return _store.transaction(write=write)
 
 
 def setup():
+    global _store
     (DATA / "refs").mkdir(parents=True, exist_ok=True)
     (DATA / "images").mkdir(parents=True, exist_ok=True)
-    with database() as db:
-        first_run = not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='rooms'").fetchone()
-        db.executescript("""
-        PRAGMA journal_mode=WAL;
-        CREATE TABLE IF NOT EXISTS preferences(id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS rooms(
-            id TEXT PRIMARY KEY, profile TEXT NOT NULL, art TEXT NOT NULL, updated TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS room_forks(
-            number INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL UNIQUE, source TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS messages(
-            seq INTEGER PRIMARY KEY, id TEXT NOT NULL UNIQUE, room TEXT NOT NULL,
-            role TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL,
-            status TEXT NOT NULL, detail TEXT NOT NULL, meta TEXT NOT NULL, created TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS by_room ON messages(room,seq);
-        CREATE INDEX IF NOT EXISTS parameter_history ON messages(room,seq)
-            WHERE status='done' AND json_type(meta,'$.parameters')='object';
-        CREATE INDEX IF NOT EXISTS image_by_url ON messages(json_extract(meta,'$.url')) WHERE kind='image';
-        CREATE UNIQUE INDEX IF NOT EXISTS one_pending ON messages(room) WHERE status='pending';
-        CREATE TABLE IF NOT EXISTS deleted_images(filename TEXT PRIMARY KEY);
-        CREATE TABLE IF NOT EXISTS affinities(room TEXT NOT NULL,speaker TEXT NOT NULL,score INTEGER NOT NULL,
-            learned TEXT NOT NULL,PRIMARY KEY(room,speaker));
-        """)
-        if "room_name" not in {r["name"] for r in db.execute("PRAGMA table_info(rooms)")}:
-            db.execute("ALTER TABLE rooms ADD COLUMN room_name TEXT NOT NULL DEFAULT ''")
-        db.execute("UPDATE messages SET status='failed',detail=? WHERE status='pending'",
-                   ("アプリが再起動したため処理が中断されました。もう一度お試しください。",))
-        db.execute("UPDATE messages SET status='interrupted' WHERE status='streaming'")
-        if first_run:
-            create_room(db, SAMPLE, "observatory")
+    _store = storage.Store(DATA)
+    with database(write=False) as snapshot:
+        unfinished = [(rid, m["id"]) for rid, room in snapshot.rooms.items() for m in room["messages"]
+                      if m["status"] in ("pending", "streaming")]
+    if unfinished or not _store.path.exists():
+        with database() as db:
+            for rid, mid in unfinished:
+                message = db.message(rid, mid)
+                if message["status"] == "pending":
+                    message.update(status="failed", detail="アプリが再起動したため処理が中断されました。もう一度お試しください。")
+                else:
+                    message["status"] = "interrupted"
+            if _store.first_run:
+                create_room(db, SAMPLE, "observatory")
     clean_deleted_images()
 
 
 def insert_message(db, room, role, kind, content, status="done", meta=None):
     mid = uuid.uuid4().hex
-    db.execute("INSERT INTO messages(id,room,role,kind,content,status,detail,meta,created) VALUES(?,?,?,?,?,?,'',?,?)",
-               (mid, room, role, kind, content, status, json.dumps(meta or {}, ensure_ascii=False), now()))
+    db.append(room, {"id": mid, "role": role, "kind": kind, "content": content, "status": status,
+                     "detail": "", "meta": deepcopy(meta or {}), "created": now()})
     return mid
 
 
@@ -148,8 +125,7 @@ def checked_room_name(value):
 
 def create_room(db, profile, art, room_name=""):
     rid = uuid.uuid4().hex
-    db.execute("INSERT INTO rooms(id,profile,art,updated,room_name) VALUES(?,?,?,?,?)",
-               (rid, json.dumps(profile, ensure_ascii=False), art, now(), checked_room_name(room_name)))
+    db.rooms[rid] = storage.new_room(deepcopy(profile), art, now(), checked_room_name(room_name))
     add_opening(db, rid, profile)
     return rid
 
@@ -157,24 +133,21 @@ def create_room(db, profile, art, room_name=""):
 def fork_room(db, source, rid):
     if not isinstance(rid, str) or not re.fullmatch(r"[0-9a-f]{32}", rid) or rid == source:
         raise Problem(400, "分岐先の識別子が無効です。")
-    db.execute("BEGIN IMMEDIATE")
-    existing = db.execute("SELECT source FROM room_forks WHERE room=?", (rid,)).fetchone()
+    existing = db.rooms.get(rid)
     if existing and existing["source"] == source:
         return room_record(db, rid)
-    if db.execute("SELECT 1 FROM rooms WHERE id=?", (rid,)).fetchone():
+    if existing:
         raise Problem(409, "この分岐先はすでに使用されています。")
-
-    result = db.execute("INSERT INTO rooms(id,profile,art,updated,room_name) SELECT ?,profile,art,?,room_name FROM rooms WHERE id=?",
-                        (rid, now(), source))
-    if not result.rowcount:
+    original = db.rooms.get(source)
+    if original is None:
         raise Problem(404, "分岐元のチャットが見つかりません。")
-    db.execute("INSERT INTO room_forks(room,source) VALUES(?,?)", (rid, source))
-    db.execute("INSERT INTO affinities(room,speaker,score,learned) SELECT ?,speaker,score,learned FROM affinities WHERE room=?",
-               (rid, source))
-
-    ids = {row["id"]: uuid.uuid4().hex for row in db.execute("SELECT id FROM messages WHERE room=?", (source,))}
-    for row in db.execute("SELECT * FROM messages WHERE room=? ORDER BY seq", (source,)):
-        meta = json.loads(row["meta"])
+    room = storage.new_room(deepcopy(original["profile"]), original["art"], now(), original["room_name"])
+    db.last_fork += 1
+    room.update(source=source, fork_number=db.last_fork, affinities=deepcopy(original["affinities"]))
+    db.rooms[rid] = room
+    ids = {m["id"]: uuid.uuid4().hex for m in original["messages"]}
+    for row in original["messages"]:
+        meta = deepcopy(row["meta"])
         reply_to = meta.pop("reply_to", None)
         if reply_to in ids:
             meta["reply_to"] = ids[reply_to]
@@ -185,47 +158,47 @@ def fork_room(db, source, rid):
             status, detail = "failed", "分岐した時点で生成中でした。このチャットで再試行できます。"
         elif status == "streaming":
             status = "interrupted"
-        db.execute("INSERT INTO messages(id,room,role,kind,content,status,detail,meta,created) VALUES(?,?,?,?,?,?,?,?,?)",
-                   (ids[row["id"]], rid, row["role"], row["kind"], row["content"], status, detail,
-                    json.dumps(meta, ensure_ascii=False), row["created"]))
+        db.append(rid, {**row, "id": ids[row["id"]], "meta": meta, "status": status, "detail": detail})
     return room_record(db, rid)
 
 
 def clean_deleted_images():
     # Retry file removal after a crash or temporary filesystem error.
+    with database(write=False) as db:
+        if not db.deleted_images:
+            return
     with database() as db:
-        for (name,) in db.execute("SELECT filename FROM deleted_images").fetchall():
+        for name in db.deleted_images.copy():
+            if not re.fullmatch(r"[0-9a-f]{32}\.png", name):
+                raise ValueError("削除対象の画像ファイル名が無効です。")
             try:
                 (DATA / "images" / name).unlink(missing_ok=True)
             except OSError:
                 logging.exception("Could not remove deleted chat image %s", name)
                 continue
-            db.execute("DELETE FROM deleted_images WHERE filename=?", (name,))
+            db.deleted_images.remove(name)
 
 
 def mark_unused_images(db, urls):
-    for (url,) in urls:
-        if isinstance(url, str) and re.fullmatch(r"/images/[0-9a-f]{32}\.png", url):
-            db.execute("""INSERT OR IGNORE INTO deleted_images SELECT ? WHERE NOT EXISTS
-                          (SELECT 1 FROM messages WHERE kind='image' AND json_extract(meta,'$.url')=?)""",
-                       (url.removeprefix("/images/"), url))
+    if urls:
+        used = {m["meta"].get("url") for _, m in db.images()}
+        for url in set(urls) - used:
+            if isinstance(url, str) and re.fullmatch(r"/images/[0-9a-f]{32}\.png", url):
+                name = url.removeprefix("/images/")
+                if name not in db.deleted_images:
+                    db.deleted_images.append(name)
 
 
 def delete_room(rid):
     with database() as db:
-        db.execute("BEGIN IMMEDIATE")
         room_record(db, rid)
-        if db.execute("SELECT 1 FROM messages WHERE room=? AND status='pending'", (rid,)).fetchone():
+        messages = db.messages(rid)
+        if any(m["status"] == "pending" for m in messages):
             raise Problem(409, "生成が終わってから、このチャットを削除してください。")
-        # Forks share immutable generated PNGs. Include request IDs to clean up interrupted image writes.
-        images = db.execute("""SELECT '/images/' || id || '.png' AS url FROM messages WHERE room=? AND kind='request'
-                               UNION SELECT json_extract(meta,'$.url') FROM messages WHERE room=? AND kind='image'""",
-                            (rid, rid)).fetchall()
-        db.execute("DELETE FROM messages WHERE room=?", (rid,))
+        images = ["/images/" + m["id"] + ".png" for m in messages if m["kind"] == "request"]
+        images.extend(m["meta"].get("url") for m in messages if m["kind"] == "image")
+        del db.rooms[rid]
         mark_unused_images(db, images)
-        db.execute("DELETE FROM affinities WHERE room=?", (rid,))
-        db.execute("DELETE FROM room_forks WHERE room=?", (rid,))
-        db.execute("DELETE FROM rooms WHERE id=?", (rid,))
     clean_deleted_images()
 
 
@@ -286,12 +259,11 @@ def profile_from(data, previous=None):
 
 
 def room_record(db, rid):
-    row = db.execute("""SELECT r.*,f.number AS fork_number FROM rooms r
-                        LEFT JOIN room_forks f ON f.room=r.id WHERE r.id=?""", (rid,)).fetchone()
-    if not row:
+    row = db.rooms.get(rid)
+    if row is None:
         raise Problem(404, "チャットが見つかりません。")
-    scores = dict(db.execute("SELECT speaker,score FROM affinities WHERE room=?", (rid,)))
-    profile = json.loads(row["profile"])
+    scores = {ident: a["score"] for ident, a in row["affinities"].items()}
+    profile = deepcopy(row["profile"])
     values = parameters.current(db, rid, profile.get("parameters"), [p["id"] for p in cast(profile)])
     return {"id": rid, "room_name": row["room_name"], "profile": profile, "art": row["art"], "updated": row["updated"],
             "parameter_values": values,
@@ -320,36 +292,57 @@ def sync_affinities(db, rid, old, new):
         prior = previous.pop(p["id"], None) or {}
         cfg = p.get("affinity") or {}
         if cfg and cfg["initial"] != prior.get("initial"):
-            db.execute("UPDATE affinities SET score=? WHERE room=? AND speaker=?", (cfg["initial"], rid, p["id"]))
+            if p["id"] in db.rooms[rid]["affinities"]:
+                db.rooms[rid]["affinities"][p["id"]]["score"] = cfg["initial"]
     for ident in previous:
-        db.execute("DELETE FROM affinities WHERE room=? AND speaker=?", (rid, ident))
+        db.rooms[rid]["affinities"].pop(ident, None)
+
+
+def update_room(db, rid, body):
+    room = db.rooms.get(rid)
+    if room is None:
+        raise Problem(404, "チャットが見つかりません。")
+    if "room_name" in body:
+        room.update(room_name=checked_room_name(body["room_name"]), updated=now())
+        if "profile" not in body and "character_id" not in body:
+            return
+    previous = room["profile"]
+    if "character_id" in body:
+        profile = edit_character(previous, body["character_id"], body.get("character"))
+    else:
+        profile = profile_from(body.get("profile"), previous)
+    if any(m["role"] == "user" for m in db.messages(rid)):
+        profile["introduction"] = previous.get("introduction", "")
+    else:
+        room["messages"] = [m for m in db.messages(rid) if m["role"] != "assistant"]
+        add_opening(db, rid, profile)
+    sync_affinities(db, rid, previous, profile)
+    room.update(profile=profile, updated=now(), art=room["art"] if previous["name"] == profile["name"] else "stars")
 
 
 def get_settings(db):
-    row = db.execute("SELECT value FROM preferences WHERE id=1").fetchone()
-    stored = json.loads(row[0]) if row else {}
+    stored = db.preferences.copy()
     stored.setdefault("anima_lora_enabled", bool(stored.get("anima_lora")))
     return {**settings.defaults(), **stored}
 
 
 def entries(db, rid, starting_at=None):
-    query = "SELECT id,role,kind,content,status,detail,meta,created FROM messages WHERE room=?"
-    params = [rid]
+    rows = db.messages(rid)
     if starting_at:
-        query += " AND seq >= (SELECT seq FROM messages WHERE room=? AND id=?)"
-        params.extend([rid, starting_at])
-    rows = db.execute(query + " ORDER BY seq", params)
+        offset = next((i for i in range(len(rows) - 1, -1, -1) if rows[i]["id"] == starting_at), len(rows))
+        rows = rows[offset:]
     messages = []
     legacy_names = None
     for row in rows:
-        message = {**dict(row), "meta": json.loads(row["meta"])}
+        message = {**row, "meta": deepcopy(row["meta"])}
+        del message["seq"]
         message["meta"].pop("_affinity_before", None)
         if message["kind"] == "text" and message["role"] == "assistant" and not message["meta"].get("narrator"):
             partial = message["status"] in ("streaming", "interrupted")
             speaker = message["meta"].get("speaker")
             if not speaker:
                 if legacy_names is None:
-                    profile = json.loads(db.execute("SELECT profile FROM rooms WHERE id=?", (rid,)).fetchone()[0])
+                    profile = db.rooms[rid]["profile"]
                     legacy_names = {person["id"]: person["name"] for person in cast(profile)}
                 speaker = legacy_names.get(message["meta"].get("speaker_id", "lead"), "")
                 if speaker:
@@ -365,22 +358,23 @@ def entries(db, rid, starting_at=None):
 
 
 def require_pending(db, rid, mid):
-    if not db.execute("SELECT 1 FROM messages WHERE room=? AND id=? AND status='pending'", (rid, mid)).fetchone():
+    message = db.message(rid, mid)
+    if not message or message["status"] != "pending":
         raise generation.Cancelled("この生成は終了しています。")
 
 
 def restore_affinity(db, rid, start, meta, cfg):
     speaker, change = meta["speaker_id"], meta["affinity"]
-    row = db.execute("SELECT score,learned FROM affinities WHERE room=? AND speaker=?", (rid, speaker)).fetchone()
+    row = db.rooms[rid]["affinities"].get(speaker)
     if row is None:  # The character may have been removed since this reply.
         return
     before = meta.get("_affinity_before")
     keep_score = row["score"] != change["score"]
-    learned = json.loads(row["learned"])
+    learned = row["learned"]
     if before is not None:
         keep_score = keep_score or cfg.get("initial") != before["initial"]
         if not before["existed"] and not keep_score:
-            db.execute("DELETE FROM affinities WHERE room=? AND speaker=?", (rid, speaker))
+            del db.rooms[rid]["affinities"][speaker]
             return
         # Restore the order too: the last 60 learned actions are shown to the model.
         for name in before["written"]:
@@ -394,11 +388,11 @@ def restore_affinity(db, rid, start, meta, cfg):
         # threshold for actions touched by this turn, leaving unrelated actions alone.
         touched = set(change["actions"]).intersection(learned)
         if touched:
-            earlier = db.execute("""SELECT json_extract(meta,'$.affinity.actions') FROM messages
-                                  WHERE room=? AND seq<? AND json_extract(meta,'$.speaker_id')=?
-                                  AND json_type(meta,'$.affinity.actions')='object' ORDER BY seq DESC""", (rid, start, speaker))
-            for (actions,) in earlier:
-                previous = json.loads(actions)
+            for message in reversed(db.messages(rid)):
+                earlier = message["meta"]
+                if message["seq"] >= start or earlier.get("speaker_id") != speaker:
+                    continue
+                previous = earlier.get("affinity", {}).get("actions", {})
                 for action in touched.intersection(previous):
                     learned[action] = previous[action]
                     touched.remove(action)
@@ -407,31 +401,31 @@ def restore_affinity(db, rid, start, meta, cfg):
             for action in touched:
                 del learned[action]
     score = row["score"] if keep_score else change["before"]
-    db.execute("UPDATE affinities SET score=?,learned=? WHERE room=? AND speaker=?",
-               (score, json.dumps(learned, ensure_ascii=False), rid, speaker))
+    row.update(score=score, learned=learned)
 
 
 def rewind_turn(rid, mid, cancelling):
     with database() as db:
-        db.execute("BEGIN IMMEDIATE")
         profile = room_record(db, rid)["profile"]
-        last = db.execute("SELECT id,seq,status,kind FROM messages WHERE room=? AND role='user' ORDER BY seq DESC LIMIT 1",
-                          (rid,)).fetchone()
+        messages = db.messages(rid)
+        last = next((m for m in reversed(messages) if m["role"] == "user"), None)
         if not last or last["id"] != mid:
             raise Problem(409, "最新のやり取りを選んでください。")
         if cancelling != (last["status"] == "pending"):
             raise Problem(409, "生成状態が変わりました。最新の会話を確認してください。")
         configs = {p["id"]: p.get("affinity") or {} for p in cast(profile)}
-        images = [("/images/" + mid + ".png",)] if last["kind"] == "request" else []
-        for row in db.execute("SELECT kind,meta FROM messages WHERE room=? AND seq>? ORDER BY seq DESC", (rid, last["seq"])):
-            meta = json.loads(row["meta"])
+        images = ["/images/" + mid + ".png"] if last["kind"] == "request" else []
+        for row in reversed(messages):
+            if row["seq"] <= last["seq"]:
+                break
+            meta = row["meta"]
             if row["kind"] == "image":
-                images.append((meta.get("url"),))
+                images.append(meta.get("url"))
             if meta.get("affinity") and meta.get("speaker_id") in configs:
                 restore_affinity(db, rid, last["seq"], meta, configs[meta["speaker_id"]])
-        db.execute("DELETE FROM messages WHERE room=? AND seq>=?", (rid, last["seq"]))
+        del messages[messages.index(last):]
         mark_unused_images(db, images)
-        db.execute("UPDATE rooms SET updated=? WHERE id=?", (now(), rid))
+        db.rooms[rid]["updated"] = now()
     if cancelling:
         generation.cancel(mid)
     if images:
@@ -448,7 +442,7 @@ class ReplyWriter:
         self.cfg = person.get("affinity") or {}
         self.tracks_affinity = bool(self.cfg and self.cfg["mode"] != "off")
         self.score = previous["score"] if previous else self.cfg.get("initial", 50)
-        self.learned = json.loads(previous["learned"]) if previous else {}
+        self.learned = deepcopy(previous["learned"]) if previous else {}
         self.existed = previous is not None
         self.registered = list(dict.fromkeys([*self.cfg.get("rules", {}), *list(self.learned)[-60:]]))
         self.judgment = None
@@ -466,11 +460,10 @@ class ReplyWriter:
         if status == "streaming" and self.reply_id and current - self.last_write < 0.12:
             return
         with database() as db:
-            db.execute("BEGIN IMMEDIATE")
             require_pending(db, self.rid, self.meta["reply_to"])
             if status == "done" and (self.judgment is not None or self.parameters):
                 # A settings edit during generation takes effect on the next reply.
-                profile = json.loads(db.execute("SELECT profile FROM rooms WHERE id=?", (self.rid,)).fetchone()[0])
+                profile = db.rooms[self.rid]["profile"]
                 person = next((p for p in cast(profile) if p["id"] == self.person["id"]), None)
                 if person and self.parameters and profile.get("parameters") == self.parameters:
                     if self.parameter_changes:
@@ -487,31 +480,32 @@ class ReplyWriter:
                     for action, minimum in written.items():
                         self.learned.pop(action, None)
                         self.learned[action] = minimum
-                    db.execute("INSERT OR REPLACE INTO affinities VALUES(?,?,?,?)",
-                               (self.rid, self.person["id"], self.judgment["score"], json.dumps(self.learned, ensure_ascii=False)))
+                    db.rooms[self.rid]["affinities"][self.person["id"]] = {
+                        "score": self.judgment["score"], "learned": deepcopy(self.learned)}
                     self.meta["affinity"] = self.judgment
-            if self.reply_id is None:
-                self.reply_id = insert_message(db, self.rid, "assistant", "text", text, status, self.meta)
+            reply_id = self.reply_id
+            if reply_id is None:
+                reply_id = insert_message(db, self.rid, "assistant", "text", text, status, self.meta)
             else:
-                db.execute("UPDATE messages SET content=?,status=?,meta=? WHERE id=?",
-                           (text, status, json.dumps(self.meta, ensure_ascii=False), self.reply_id))
+                db.message(self.rid, reply_id).update(content=text, status=status, meta=deepcopy(self.meta))
+        self.reply_id = reply_id
         self.last_write = current
 
 
 def write_turn(rid, mid, conf, profile, history, speakers, selection):
     if not speakers:
         return  # All planned replies were saved before the previous attempt stopped.
-    with database() as db:
-        previous = {row["speaker"]: row for row in db.execute("SELECT * FROM affinities WHERE room=?", (rid,))}
+    with database(write=False) as db:
+        previous = db.rooms[rid]["affinities"]
         definitions = profile.get("parameters", [])
         values = parameters.current(db, rid, definitions, [p["id"] for _, p in speakers])
-        interrupted = dict(db.execute("""SELECT json_extract(meta,'$.speaker_id'),id FROM messages
-                                         WHERE room=? AND status='interrupted' AND json_extract(meta,'$.reply_to')=?""", (rid, mid)))
+        interrupted = {m["meta"].get("speaker_id"): m["id"] for m in db.messages(rid)
+                       if m["status"] == "interrupted" and m["meta"].get("reply_to") == mid}
 
     def remember_plan(ids):
         with database() as db:
-            db.execute("UPDATE messages SET meta=json_insert(meta,'$.group_speakers',json(?)) WHERE id=?",
-                       (json.dumps(ids), mid))
+            require_pending(db, rid, mid)
+            db.message(rid, mid)["meta"].setdefault("group_speakers", list(ids))
 
     writers = {number: ReplyWriter(rid, mid, person, previous.get(person["id"]), interrupted.get(person["id"]),
                                    definitions, values.get(person["id"], {}))
@@ -537,7 +531,7 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
     operation = "image" if kind == "request" else "chat"
     try:
         with generation.active(mid), model_log.operation(DATA, operation, conf, room=rid, message=mid) as log:
-            with database() as db:
+            with database(write=False) as db:
                 require_pending(db, rid, mid)
             image_meta = None
             if operation == "chat":
@@ -554,11 +548,13 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
                 if conf["image_engine"] == "anima" and conf["anima_lora_enabled"]:
                     image_meta.update(lora=conf["anima_lora"], lora_strength=conf["anima_strength"])
             with database() as db:
-                db.execute("BEGIN IMMEDIATE")
                 require_pending(db, rid, mid)
-                db.execute("UPDATE messages SET status='done',meta=json_remove(meta,'$.directions') WHERE id=?", (mid,))
+                anchor = db.message(rid, mid)
+                anchor["status"] = "done"
+                anchor["meta"].pop("directions", None)
                 # A speaker may have been removed since the failed attempt.
-                db.execute("DELETE FROM messages WHERE room=? AND status='interrupted' AND json_extract(meta,'$.reply_to')=?", (rid, mid))
+                db.rooms[rid]["messages"] = [m for m in db.messages(rid) if not (
+                    m["status"] == "interrupted" and m["meta"].get("reply_to") == mid)]
                 if image_meta:
                     path = DATA / "images" / (mid + ".png")
                     tmp = path.with_suffix(".tmp")
@@ -568,7 +564,7 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
                     finally:
                         tmp.unlink(missing_ok=True)
                     insert_message(db, rid, "assistant", "image", content, meta=image_meta)
-                db.execute("UPDATE rooms SET updated=? WHERE id=?", (now(), rid))
+                db.rooms[rid]["updated"] = now()
     except generation.Cancelled:
         return
     except Exception as exc:
@@ -578,14 +574,18 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
         if log:
             detail += log.hint
         with database() as db:
-            db.execute("UPDATE messages SET status='interrupted' WHERE room=? AND status='streaming' AND json_extract(meta,'$.reply_to')=?", (rid, mid))
-            db.execute("UPDATE messages SET status='failed',detail=? WHERE id=? AND status='pending'", (detail, mid))
+            for m in db.messages(rid):
+                if m["status"] == "streaming" and m["meta"].get("reply_to") == mid:
+                    m["status"] = "interrupted"
+            anchor = db.message(rid, mid)
+            if anchor and anchor["status"] == "pending":
+                anchor.update(status="failed", detail=detail)
 
 
 def named_turn(row, profile, *, for_story=False):
     message = row["content"]
     if row["role"] == "assistant":
-        meta = json.loads(row["meta"])
+        meta = row["meta"]
         opening = meta.get("narrator")
         ident = meta.get("speaker_id")
         speaker = "物語の導入" if opening else meta.get("speaker")
@@ -605,16 +605,18 @@ def named_turn(row, profile, *, for_story=False):
 
 def recent_history(db, rid, profile, before=None, *, for_story=False):
     # A failed group turn may already have finished, visible replies to this user message.
-    query = """SELECT role,content,meta FROM messages AS m WHERE room=? AND kind='text'
-               AND (status='done' OR (role='user' AND status='failed' AND id=(
-                   SELECT json_extract(a.meta,'$.reply_to') FROM messages AS a
-                   WHERE a.room=m.room AND a.seq>m.seq AND a.status='done' ORDER BY a.seq LIMIT 1)))"""
-    params = [rid]
-    if before is not None:
-        query += " AND seq < ?"
-        params.append(before)
-    turns = (named_turn(row, profile, for_story=for_story) for row in db.execute(query + " ORDER BY seq", params))
-    return [turn for turn in turns if turn[1].strip()]
+    turns = []
+    next_reply_to = None
+    for row in reversed(db.messages(rid)):
+        done = row["status"] == "done"
+        answered = row["role"] == "user" and row["status"] == "failed" and row["id"] == next_reply_to
+        if row["kind"] == "text" and (before is None or row["seq"] < before) and (done or answered):
+            turn = named_turn(row, profile, for_story=for_story)
+            if turn[1].strip():
+                turns.append(turn)
+        if done:
+            next_reply_to = row["meta"].get("reply_to")
+    return turns[::-1]
 
 
 def resolve_moss_refs(db, sources, characters=(), *, required=True):
@@ -630,10 +632,8 @@ def resolve_moss_refs(db, sources, characters=(), *, required=True):
         if not isinstance(source, str) or not source:
             raise Problem(400, "参照元の画像を選んでください。")
         if re.fullmatch(r"/images/[0-9a-f]{32}\.png", source):
-            row = db.execute("SELECT 1 FROM messages WHERE kind='image' AND json_extract(meta,'$.url')=? LIMIT 1",
-                             (source,)).fetchone()
             file = DATA / source.lstrip("/")
-            if not row:
+            if not any(m["meta"].get("url") == source for _, m in db.images()):
                 raise Problem(400, "選んだ生成画像が見つかりません。参照元を選び直してください。")
             try:
                 png = references.normalized_png(file.read_bytes(), preserve_alpha=True)
@@ -658,9 +658,9 @@ def resolve_moss_refs(db, sources, characters=(), *, required=True):
 
 def enqueue(rid, body):
     with database() as db:
-        db.execute("BEGIN IMMEDIATE")
         profile = room_record(db, rid)["profile"]
-        if db.execute("SELECT 1 FROM messages WHERE room=? AND status='pending'", (rid,)).fetchone():
+        messages = db.messages(rid)
+        if any(m["status"] == "pending" for m in messages):
             raise Problem(409, "このチャットでは生成中です。")
         conf = get_settings(db)
         target = body.get("target", "auto")
@@ -668,11 +668,11 @@ def enqueue(rid, body):
         before = None
         completed = []
         if retry:
-            last = db.execute("SELECT * FROM messages WHERE room=? AND role='user' ORDER BY seq DESC LIMIT 1", (rid,)).fetchone()
+            last = next((m for m in reversed(messages) if m["role"] == "user"), None)
             if not last or last["id"] != retry or last["status"] != "failed":
                 raise Problem(409, "最新の失敗したリクエストを選んでください。")
             mid, kind, content = last["id"], last["kind"], last["content"]
-            meta = json.loads(last["meta"])
+            meta = last["meta"]
             if "moss_references" in meta:
                 conf["image_engine"] = "moss"
             scene_ids = meta.get("scene_message_ids", [])
@@ -681,10 +681,10 @@ def enqueue(rid, body):
             if target not in ("auto", "all") and target not in [p["id"] for p in cast(profile)]:
                 target = "auto"
             before = last["seq"]
-            completed = db.execute("SELECT role,content,meta FROM messages WHERE room=? AND seq>? AND status='done' "
-                                   "AND json_extract(meta,'$.reply_to')=? ORDER BY seq", (rid, before, mid)).fetchall()
-            db.execute("""UPDATE messages SET status='pending',detail='',meta=json_set(meta,'$.retried',1)
-                          WHERE id=?""", (mid,))
+            completed = [m for m in messages if m["seq"] > before and m["status"] == "done"
+                         and m["meta"].get("reply_to") == mid]
+            last.update(status="pending", detail="")
+            meta["retried"] = 1
         else:
             kind, content, size = body.get("kind"), body.get("content"), body.get("size", "square")
             scene_ids = body.get("scene_message_ids", [])
@@ -723,13 +723,9 @@ def enqueue(rid, body):
             mid = insert_message(db, rid, "user", kind, content, "pending", meta)
         if retry and kind == "request" and conf["image_engine"] == "moss" and "moss_references" not in meta:
             meta["moss_references"] = resolve_moss_refs(db, None, engine.image_refs(profile))
-            db.execute("UPDATE messages SET meta=json_set(meta,'$.moss_references',json(?)) WHERE id=?",
-                       (json.dumps(meta["moss_references"], ensure_ascii=False), mid))
         scene = []
         if scene_ids:
-            slots = ",".join("?" for _ in scene_ids)
-            rows = db.execute(f"SELECT seq,role,content,meta FROM messages WHERE room=? AND kind='text' "
-                              f"AND status='done' AND id IN ({slots}) ORDER BY seq", [rid, *scene_ids]).fetchall()
+            rows = [m for m in messages if m["kind"] == "text" and m["status"] == "done" and m["id"] in scene_ids]
             if len(rows) != len(scene_ids):
                 raise Problem(400, "選んだ会話が見つかりません。場面を選び直してください。")
             scene = [named_turn(row, profile) for row in rows]
@@ -739,7 +735,7 @@ def enqueue(rid, body):
         if for_story:
             history.append(("user", CONTINUE_SCENE if kind == "continue" else content))
             history.extend(named_turn(row, profile, for_story=True) for row in completed)
-        finished_ids = {json.loads(row["meta"])["speaker_id"] for row in completed}
+        finished_ids = {row["meta"]["speaker_id"] for row in completed}
         planned = meta.get("group_speakers")
         speakers = [(number, p) for number, p in enumerate(cast(profile), 1)
                     if p["id"] not in finished_ids and target in ("auto", "all", p["id"])
@@ -748,7 +744,7 @@ def enqueue(rid, body):
         if planned is not None:
             speakers.sort(key=lambda item: planned.index(item[1]["id"]))
             selection = "resume"
-        db.execute("UPDATE rooms SET updated=? WHERE id=?", (now(), rid))
+        db.rooms[rid]["updated"] = now()
     args = (rid, mid, conf, profile, history, kind, content, size, speakers, selection, scene,
             meta.get("directions", ""), meta.get("moss_references", []))
     threading.Thread(target=process, args=args, daemon=True).start()
@@ -766,18 +762,30 @@ def lan_address(address):
 
 
 def lan_urls(port):
-    # Linux SIOCGIFADDR returns the interface's IPv4 sockaddr in ifreq.
-    addresses = set()
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-        for _, name in socket.if_nameindex():
-            try:
-                info = fcntl.ioctl(sock, 0x8915, struct.pack("256s", os.fsencode(name)))
-            except OSError:
-                continue
-            address = socket.inet_ntoa(info[20:24])
-            if lan_address(address):
-                addresses.add(address)
-    return [f"http://{address}:{port}/" for address in sorted(addresses)]
+    if sys.platform.startswith("linux"):
+        import fcntl
+        import struct
+        addresses = set()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            for _, name in socket.if_nameindex():
+                try:
+                    info = fcntl.ioctl(sock, 0x8915, struct.pack("256s", os.fsencode(name)))
+                    addresses.add(socket.inet_ntoa(info[20:24]))
+                except OSError:
+                    continue
+    else:
+        addresses = {entry[4][0] for entry in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET)}
+    return [f"http://{address}:{port}/" for address in sorted(addresses) if lan_address(address)]
+
+
+def lock_data_file(handle):
+    if os.name == "nt":
+        import msvcrt
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -828,7 +836,7 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise Problem(400, "無効なリクエストです。")
         if path == "/api/references/comfy-history" and self.command in ("GET", "POST"):
-            with database() as db:
+            with database(write=False) as db:
                 base = get_settings(db)["image_url"]
             try:
                 if not write:
@@ -848,7 +856,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem(502, "ComfyUI の生成画像を取得できませんでした。" + str(exc)) from exc
             return self.send(201, {"id": references.store_png(DATA / "refs", png)})
         if path == "/api/references" and self.command == "POST":
-            with database() as db:
+            with database(write=False) as db:
                 preserve_alpha = body.get("preserve_alpha") is True or get_settings(db)["image_engine"] == "moss"
             try:
                 ident = references.store(DATA / "refs", body.get("image"), preserve_alpha=preserve_alpha)
@@ -866,7 +874,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem(400, "人物設定か、この画像への追加指示を入力してください。")
             if not isinstance(world, str) or len(world) > FIELDS["world"]:
                 raise Problem(400, "世界観の設定を確認してください。")
-            with database() as db:
+            with database(write=False) as db:
                 conf = get_settings(db)
                 moss_options = {}
                 if conf["image_engine"] == "moss":
@@ -893,26 +901,27 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem(502, str(exc)) from exc
             return self.send(200, {folder: names})
         if path in ("/api/status", "/api/settings", "/api/settings/test", "/api/settings/models"):
-            with database() as db:
+            saving = self.command == "PUT" and path == "/api/settings"
+            with database(write=saving) as db:
                 current = get_settings(db)
-                if not write and path == "/api/status":
-                    return self.send(200, {**engine.connection_status(current), "provider": current["provider"]})
-                if not write and path == "/api/settings":
-                    return self.send(200, settings.public(current))
-                try:
-                    conf = settings.update(current, body)
-                except ValueError as exc:
-                    raise Problem(400, str(exc)) from exc
-                if self.command == "PUT" and path == "/api/settings":
-                    db.execute("INSERT OR REPLACE INTO preferences VALUES(1,?)", (json.dumps(conf, ensure_ascii=False),))
-                    return self.send_after_commit(db, settings.public(conf))
-                if self.command == "POST" and path == "/api/settings/test":
-                    return self.send(200, engine.connection_status(conf))
-                if self.command == "POST" and path == "/api/settings/models":
+                if write:
                     try:
-                        return self.send(200, {"models": engine.model_names(conf)})
-                    except engine.EngineError as exc:
-                        raise Problem(502, str(exc)) from exc
+                        conf = settings.update(current, body)
+                    except ValueError as exc:
+                        raise Problem(400, str(exc)) from exc
+                    if saving:
+                        db.preferences = conf
+            if not write and path == "/api/status":
+                return self.send(200, {**engine.connection_status(current), "provider": current["provider"]})
+            if path == "/api/settings" and (not write or saving):
+                return self.send(200, settings.public(conf if saving else current))
+            if self.command == "POST" and path == "/api/settings/test":
+                return self.send(200, engine.connection_status(conf))
+            if self.command == "POST" and path == "/api/settings/models":
+                try:
+                    return self.send(200, {"models": engine.model_names(conf)})
+                except engine.EngineError as exc:
+                    raise Problem(502, str(exc)) from exc
         if path == "/api/profile-import" and self.command == "POST":
             mode = body.get("mode", "classify")
             if mode not in ("classify", "generate"):
@@ -922,7 +931,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Problem(400, f"設定の入力は{profile_import.MAX_SOURCE_CHARS}文字以内にしてください。")
             if mode == "classify" and not source.strip():
                 raise Problem(400, "分類したい設定文を入力してください。")
-            with database() as db:
+            with database(write=False) as db:
                 conf = get_settings(db)
             with model_log.operation(DATA, "profile", conf) as log:
                 try:
@@ -932,16 +941,18 @@ class Handler(BaseHTTPRequestHandler):
                                   str(exc) + (log.hint if log else "")) from exc
             return self.send(200, {"profile": draft})
         if path == "/api/rooms":
-            with database() as db:
-                if self.command == "POST":
-                    p = profile_from(body.get("profile"))
-                    return self.send_after_commit(db, {"id": create_room(db, p, "stars", body.get("room_name", ""))})
-                if not write:
-                    ids = db.execute("SELECT id FROM rooms ORDER BY updated DESC,rowid DESC").fetchall()
-                    return self.send(200, [room_record(db, row[0]) for row in ids])
+            if self.command == "POST":
+                p = profile_from(body.get("profile"))
+                with database() as db:
+                    rid = create_room(db, p, "stars", body.get("room_name", ""))
+                return self.send(200, {"id": rid})
+            if not write:
+                with database(write=False) as db:
+                    ids = sorted(reversed(db.rooms), key=lambda rid: db.rooms[rid]["updated"], reverse=True)
+                    return self.send(200, [room_record(db, rid) for rid in ids])
         progress = re.fullmatch(r"/api/rooms/([0-9a-f]{32})/progress/([0-9a-f]{32})", path)
         if progress and not write:
-            with database() as db:
+            with database(write=False) as db:
                 return self.send(200, entries(db, *progress.groups()))
         m = re.fullmatch(r"/api/rooms/([0-9a-f]{32})(/messages|/suggestions|/fork|/cancel|/undo)?", path)
         if m:
@@ -952,12 +963,12 @@ class Handler(BaseHTTPRequestHandler):
             if self.command == "POST" and suffix == "/fork":
                 with database() as db:
                     fork = fork_room(db, rid, body.get("fork_id", uuid.uuid4().hex))
-                    return self.send_after_commit(db, fork)
+                return self.send(200, fork)
             if not suffix and self.command == "DELETE":
                 delete_room(rid)
                 return self.send(200, {"id": rid})
             if self.command == "POST" and suffix == "/suggestions":
-                with database() as db:
+                with database(write=False) as db:
                     profile = room_record(db, rid)["profile"]
                     conf = get_settings(db)
                     history = recent_history(db, rid, profile)
@@ -973,44 +984,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {"suggestions": ideas})
             if self.command == "POST" and suffix == "/messages":
                 return self.send(202, enqueue(rid, body))
-            if not suffix:
+            if not suffix and not write:
+                with database(write=False) as db:
+                    return self.send(200, {**room_record(db, rid), "messages": entries(db, rid)})
+            if not suffix and self.command == "PUT":
                 with database() as db:
-                    if self.command == "PUT":
-                        db.execute("BEGIN IMMEDIATE")
-                    room = room_record(db, rid)
-                    if not write:
-                        return self.send(200, {**room, "messages": entries(db, rid)})
-                    if self.command == "PUT":
-                        if "room_name" in body:
-                            db.execute("UPDATE rooms SET room_name=?,updated=? WHERE id=?",
-                                       (checked_room_name(body["room_name"]), now(), rid))
-                            if "profile" not in body and "character_id" not in body:
-                                return self.send_after_commit(db, {"id": rid})
-                        if "character_id" in body:
-                            p = edit_character(room["profile"], body["character_id"], body.get("character"))
-                        else:
-                            p = profile_from(body.get("profile"), room["profile"])
-                        if not db.execute("SELECT 1 FROM messages WHERE room=? AND role='user' LIMIT 1", (rid,)).fetchone():
-                            db.execute("DELETE FROM messages WHERE room=? AND role='assistant'", (rid,))
-                            add_opening(db, rid, p)
-                        else:
-                            p["introduction"] = room["profile"].get("introduction", "")
-                        art = room["art"] if room["profile"]["name"] == p["name"] else "stars"
-                        sync_affinities(db, rid, room["profile"], p)
-                        db.execute("UPDATE rooms SET profile=?,art=?,updated=? WHERE id=?", (json.dumps(p, ensure_ascii=False), art, now(), rid))
-                        return self.send_after_commit(db, {"id": rid})
+                    update_room(db, rid, body)
+                return self.send(200, {"id": rid})
         if path == "/api/gallery" and not write:
-            with database() as db:
-                rows = db.execute("SELECT m.content,m.meta,m.created,r.profile,r.id FROM messages m JOIN rooms r ON r.id=m.room WHERE kind='image' ORDER BY seq DESC")
-                return self.send(200, [{"caption": r["content"], "name": json.loads(r["profile"])["name"], "room": r["id"],
-                                        "created": r["created"], **json.loads(r["meta"])} for r in rows])
+            with database(write=False) as db:
+                rows = sorted(db.images(), key=lambda item: item[1]["seq"], reverse=True)
+                return self.send(200, [{"caption": m["content"], "name": db.rooms[rid]["profile"]["name"],
+                                        "room": rid, "created": m["created"], **m["meta"]} for rid, m in rows])
         if not write:
             if re.fullmatch(r"/refs/[0-9a-f]{64}\.png", path):
                 file = DATA / path.lstrip("/")
             elif re.fullmatch(r"/images/[0-9a-f]{32}\.png", path):
                 file = DATA / path.lstrip("/")
-                with database() as db:
-                    if db.execute("SELECT 1 FROM deleted_images WHERE filename=?", (file.name,)).fetchone():
+                with database(write=False) as db:
+                    if file.name in db.deleted_images:
                         raise Problem(404, "画像が見つかりません。")
             else:
                 file = (STATIC / ("index.html" if path == "/" else path.lstrip("/"))).resolve()
@@ -1019,10 +1011,6 @@ class Handler(BaseHTTPRequestHandler):
             if file.is_file():
                 return self.send(200, file.read_bytes(), mimetypes.guess_type(file.name)[0] or "application/octet-stream")
         raise Problem(404, "見つかりません。")
-
-    def send_after_commit(self, db, result):
-        db.commit()
-        self.send(200, result)
 
     def handle_request(self):
         try:
@@ -1053,11 +1041,12 @@ def main():
     with ThreadingHTTPServer(("127.0.0.1" if opts.local_only else "0.0.0.0", opts.port), Handler) as server:
         # One owner at a time may recover pending jobs in a given database.
         DATA.mkdir(parents=True, exist_ok=True)
-        with (DATA / "app.lock").open("a") as lock:
+        with (DATA / "app.lock").open("a+b") as lock:
             try:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                sys.exit("この保存先を使う Lunaria はすでに起動しています。")
+                lock_data_file(lock)
+            except OSError as exc:
+                sys.exit(f"保存先をロックできません。この保存先で Lunaria がすでに起動しているか、"
+                         f"フォルダーのアクセス権を確認してください。({exc})")
             setup()
             def stop(signum, frame):
                 raise KeyboardInterrupt
@@ -1068,7 +1057,7 @@ def main():
                     for url in lan_urls(server.server_port):
                         print(f"LAN      {url}", flush=True)
                 except OSError:
-                    print("LAN 用の IPv4 アドレスは hostname -I で確認できます。", flush=True)
+                    print("LAN 用の IPv4 アドレスは、この PC のネットワーク設定で確認できます。", flush=True)
             try:
                 server.serve_forever()
             except KeyboardInterrupt:

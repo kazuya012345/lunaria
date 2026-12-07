@@ -1,5 +1,4 @@
 """Room-defined character parameters. Completed replies are the source of their values."""
-import json
 import re
 import uuid
 
@@ -32,11 +31,12 @@ def current(db, room, definitions, speakers):
         return {}
     values = {s: {p["id"]: p["initial"] for p in definitions} for s in speakers}
     missing = {(s, key) for s, params in values.items() for key in params}
-    rows = db.execute("""SELECT json_extract(meta,'$.speaker_id'),json_extract(meta,'$.parameters')
-                         FROM messages WHERE room=? AND status='done' AND json_type(meta,'$.parameters')='object'
-                         ORDER BY seq DESC""", (room,))
-    for speaker, changes in rows:
-        for key, change in json.loads(changes).items():
+    for message in reversed(db.messages(room)):
+        changes = message["meta"].get("parameters")
+        if message["status"] != "done" or not isinstance(changes, dict):
+            continue
+        speaker = message["meta"].get("speaker_id")
+        for key, change in changes.items():
             if (speaker, key) in missing:
                 values[speaker][key] = change["value"]
                 missing.remove((speaker, key))

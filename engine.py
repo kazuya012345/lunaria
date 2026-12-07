@@ -544,7 +544,7 @@ def recent_comfy_images(base):
 
 def image_graph(prompt, width, height, refs):
     try:
-        graph = json.loads(WORKFLOW.read_text())
+        graph = json.loads(WORKFLOW.read_text(encoding="utf-8"))
         conditioning, = [v["inputs"] for v in graph.values() if v["class_type"] == "MiniMaxH3ImageConditioning"]
         conditioning.update(prompt=prompt, width=width, height=height)
         for key in list(conditioning):
@@ -597,7 +597,7 @@ def anima_graph(conf, prompt, width, height):
 
 def render_image(conf, prompt, width, height, filenames, *, has_directions=False):
     if conf["image_engine"] == "moss":
-        graph = json.loads((ROOT / "workflows/snapref-moss.json").read_text())
+        graph = json.loads((ROOT / "workflows/snapref-moss.json").read_text(encoding="utf-8"))
         graph["4"]["inputs"]["text"] = prompt
         graph["6"]["inputs"].update(width=width, height=height)
         graph["8"]["inputs"]["seed"] = secrets.randbits(48)

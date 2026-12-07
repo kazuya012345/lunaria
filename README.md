@@ -17,28 +17,50 @@ Lunaria は、主人公・会話相手・舞台を決めて、日本語の小説
 
 | 用途 | 用意するもの |
 | --- | --- |
-| Lunaria 本体を動かすPC | Linux、Python 3.10 以降、Python の `sqlite3`（JSON関数対応）、Pillow。`start.sh` は Bash を使います。Pillow は人物画像の読み込みに使い、現在の実装では起動時に読み込みます。 |
+| Lunaria 本体を動かすPC | Windows または Linux、Python 3.10 以降（venv・pip を含む）。Linux のセットアップ・起動には Bash を使います。セットアップ時に画像読み込み用の Pillow が仮想環境に入ります。 |
 | 会話を生成する接続先 | Abyss／Strata、OpenAI 互換 API、Ollama、またはテキスト生成対応の ComfyUI のうち1つと、そこで利用できる会話モデル。同じPCでも、Lunaria から接続できる別のマシンでも動作します。 |
 | 操作する端末 | JavaScript が有効なブラウザー。PCまたは同じLANのスマートフォンから使えます。 |
 
 ComfyUI を**会話バックエンド**に選ぶ場合は、接続先に `CLIPLoader`、`TextGenerateV2`、`PreviewAny` と対応するテキストモデルが必要です。Abyss／Strata、OpenAI 互換 API、Ollama を使う場合は、ComfyUI を入れずにチャットを始められます。
 
-## 起動
+## インストールと起動
 
-初回は Git でリポジトリを取得し、Python の仮想環境に Pillow をインストールします。
+Git を使う場合は、以下で Lunaria を取得します。ZIP で取得する場合は GitHub の「Code」→「Download ZIP」からダウンロードし、書き込みできるフォルダーに展開して、`README.md` と `setup.bat` があるフォルダーを開いてください。
 
-```bash
+```text
 git clone https://github.com/kazuya012345/lunaria.git
 cd lunaria
-python3 -m venv ~/.venvs/lunaria
-source ~/.venvs/lunaria/bin/activate
-python -m pip install Pillow
+```
+
+### Windows
+
+1. Python 3.10 以降をインストールします。コマンドプロンプトで `py -3 --version` または `python --version` を実行してバージョンを確認してください。
+2. Lunaria のフォルダーで `setup.bat` をダブルクリックします。初回はインターネット接続が必要です。「Setup complete」が表示されたらセットアップ完了です。
+3. `start.bat` をダブルクリックし、表示された URL をブラウザーで開きます。次回からは `start.bat` だけで起動できます。
+
+コマンドプロンプトから実行する場合は、Lunaria のフォルダーで次の2行を順に入力します。PowerShell ではそれぞれ `.\setup.bat`、`.\start.bat` を使います。
+
+```bat
+setup.bat
+start.bat
+```
+
+### Linux
+
+Python 3.10 以降を用意し、Lunaria のフォルダーで次を実行します。Debian／Ubuntu で `venv` または `ensurepip` が見つからない場合は、`sudo apt install python3-venv` を実行してからセットアップを再実行してください。
+
+```bash
+./setup.sh
 ./start.sh
 ```
 
-このPCでは [Lunaria を開く](http://127.0.0.1:8765/) から利用できます。同じLANのスマートフォンや別のPCでは、起動した端末の `LAN` 行に表示されるURL（例：`http://192.168.1.20:8765/`）を開いてください。複数表示された場合は、その端末と同じネットワークのアドレスを選びます。終了は起動した端末で Ctrl+C を押します。
+ZIP 展開後に実行権限のエラーが出たら `chmod +x setup.sh start.sh` を実行してください。どちらの OS でも、セットアップはプロジェクト内の `.venv` に依存パッケージをインストールします。アプリを更新したときも同じセットアップを再実行できます。起動スクリプトがこの仮想環境を直接利用するため、手動での有効化は不要です。
 
-LAN 接続はプライベート IPv4 とリンクローカル IPv4 に対応します。Lunaria のログインやトークンは不要で、接続した端末は同じチャット履歴と設定を共有します。このPCだけで使う場合は `./start.sh --local-only`、待受ポートを変更する場合は、例えば `./start.sh --port 8766` で起動します。次回も同じ仮想環境を有効にしてから起動してください。
+### ブラウザーで開いて接続する
+
+起動したPCではブラウザーで [Lunaria を開きます](http://127.0.0.1:8765/)。同じLANのスマートフォンや別のPCでは、起動時に `LAN` 行に表示されるURL（例：`http://192.168.1.20:8765/`）を開いてください。複数表示された場合は、その端末と同じネットワークのアドレスを選びます。終了は起動した端末で Ctrl+C を押します。
+
+LAN 接続はプライベート IPv4 とリンクローカル IPv4 に対応します。Lunaria のログインやトークンは不要で、接続した端末は同じチャット履歴と設定を共有します。このPCだけで使うには Windows で `start.bat --local-only`、Linux で `./start.sh --local-only` と指定します。ポートを変える場合は起動コマンドの末尾に `--port 8766` のように追加します。
 
 会話モデルを起動したら、サイドバーの「接続設定」→「キャラチャット」で、Lunaria のPCから見た会話APIのURLを入力します。「モデル一覧を取得」でモデルを選び、「接続を確認」で会話側が「接続済み」になったら「設定を保存」を押してください。Abyss ではモデル名を空欄にして起動中のモデルを使うこともできます。**画像側が「未接続」のままでもチャットを始められます。** 初回は「星降る天文台」の見本が用意されています。
 
@@ -133,7 +155,7 @@ PCでは右側の「設定ノート」で人物を切り替えると、その人
 
 Abyss の DeepSeek V4.1 Flash では、「接続設定」→「キャラチャット」の「リピートペナルティ（返信）」に倍率を指定できます。空欄はサーバー任せ、`1.0` は中立、`1.05` など 1 より大きい値は反復を抑える指定です。Lunaria は一人または複数人のキャラクター返信に `repetition_penalty` を送ります。モデル名が空欄の場合は、接続先のモデル一覧から対象を一意に確認できたときに適用します。Abyss 1.3.244 の標準 DeepSeek パックは数値を無視するため、1 より大きい場合は同じ台詞や情景を繰り返さない指示も加えます。
 
-Abyss／OpenAI 互換 API で認証が必要な場合は「API キー（任意）」に入力します。キーはこのPCのデータベースに保存します。同じ接続先では空欄で保存すると登録済みのキーを維持でき、「保存しているキーを消去」で削除できます。会話の接続先を変えた場合は必要に応じて再入力してください。
+Abyss／OpenAI 互換 API で認証が必要な場合は「API キー（任意）」に入力します。キーはこのPCの `data/lunaria.json` に保存します。同じ接続先では空欄で保存すると登録済みのキーを維持でき、「保存しているキーを消去」で削除できます。会話の接続先を変えた場合は必要に応じて再入力してください。
 
 「接続設定」→「キャラチャット」の「会話モデルのタイムアウト（秒）」で、返信・返信候補・人物設定の生成や分類など、会話モデルの呼び出しごとに待つ時間を指定できます。30分待つ場合は `1800` を入力して保存します。Abyss・OpenAI 互換 API・Ollama では、ストリーミング中に次のデータが届くまでの待ち時間です。ComfyUI を会話に使う場合は、ジョブ受付後の完了待ちに適用します。空欄で保存すると、通常の会話 API は900秒（15分）、ComfyUI の会話は `LUNARIA_JOB_TIMEOUT` の値（標準1800秒）に戻ります。
 
@@ -189,20 +211,22 @@ Anima モデルの初期値は `hakushimixanima_v100.safetensors` です。「�
 
 ## データと動作確認
 
-`data/lunaria.sqlite3` に設定と会話、`data/refs/` に参照画像、`data/images/` に生成結果を保存します。バックアップはアプリ終了後に `data/` をコピーしてください。`LUNARIA_DATA` で保存先を変更できます。
+`data/lunaria.json` に部屋、会話履歴、人物設定、好感度、接続設定を UTF-8 の JSON で保存します。参照画像は `data/refs/`、生成結果は `data/images/` に保存します。バックアップや別のPCへの移行は、アプリを終了してから `data/` 全体をコピーしてください。保存先は環境変数 `LUNARIA_DATA` で変更できます。
+
+**SQLite 版から更新する場合**は、旧アプリを終了し、`data/` 全体をバックアップしてから、新しいセットアップと起動を順に実行します。同じ保存先に旧 `lunaria.sqlite3` があり、`lunaria.json` がまだなければ、初回起動時に自動変換します。元のファイルは残ります。変換時だけ Python 標準の `sqlite3` モジュールが必要です。新規インストールと変換後の起動は Python の JSON 読み書きで完結します。
 
 通信ログは初期設定でオフです。「接続設定」の「ログモードを有効にする」にチェックを入れて保存すると、次の操作から `data/logs/` に UTF-8 のテキストで記録します。エラー画面の「ログ」に表示されるパスを開くと、送ったプロンプト、生の応答、結合した本文、エラーを順に確認できます。ファイル名は日時と用途（`chat` が返信、`suggestions` が返信候補、`profile` が設定文の分類、`portrait` が参照画像の作成、`image` が場面の画像生成）を含みます。
 
 ログには会話履歴・人物設定や、バックエンドが応答に含めた思考フィールドも入ります。認証ヘッダーは記録対象外です。ログはチャット履歴の削除後も残り、不要になったファイルは `logs/` から削除できます。
 
 ```bash
-python3 -m unittest discover -v
+.venv/bin/python -m unittest discover -v
 # Chrome または Chromium を使った画面操作のテスト
-LUNARIA_BROWSER_TEST=1 python3 -m unittest -v test_timeline
+LUNARIA_BROWSER_TEST=1 .venv/bin/python -m unittest -v test_timeline
 # ローカル ComfyUI と実モデルを使うテスト
-LUNARIA_LIVE_TEST=1 python3 -m unittest -v test_live
+LUNARIA_LIVE_TEST=1 .venv/bin/python -m unittest -v test_live
 # 起動済みの Abyss テストサーバーで3人の応答を確認
-LUNARIA_ABYSS_TEST_URL=http://127.0.0.1:18082/v1 python3 -m unittest -v test_group
+LUNARIA_ABYSS_TEST_URL=http://127.0.0.1:18082/v1 .venv/bin/python -m unittest -v test_group
 ```
 
 Abyss の API と MiniMax H3 Image の参照生成については、それぞれの公式資料を参照してください。[Abyss](https://github.com/zephel01/Abyss/blob/main/README.ja.md) · [ComfyUI の MiniMax H3 Image](https://blog.comfy.org/p/minimax-h3-image-is-now-available)
