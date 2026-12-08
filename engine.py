@@ -15,7 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from persona import ANIMA_CHAT, IMAGE_DIRECTIONS_RULE, MINIMAX_CHAT, MINIMAX_DIRECTOR, MOSS_CHAT, NARRATION, NARRATION_RULE, PROTAGONIST_FIELDS, SCENE_RULE, SUGGEST_FORMAT, marked_narration, system_message
+from persona import ANIMA_CHAT, IMAGE_DIRECTIONS_RULE, MINIMAX_CHAT, MINIMAX_DIRECTOR, MOSS_CHAT, NARRATION, NARRATION_RULE, NARRATOR_LABELS, PROTAGONIST_FIELDS, SCENE_RULE, SUGGEST_FORMAT, marked_narration, system_message
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.getenv("LUNARIA_DATA", ROOT / "data")).resolve()
@@ -24,6 +24,7 @@ CHAT_MODEL = os.getenv("LUNARIA_CHAT_MODEL", "qwen3vl_4b_fp8_scaled.safetensors"
 WORKFLOW = Path(os.getenv("LUNARIA_WORKFLOW", ROOT / "workflows/minimax-image.json"))
 TIMEOUT = int(os.getenv("LUNARIA_JOB_TIMEOUT", "1800"))
 CHAT_TIMEOUT = 15 * 60
+IMAGE_HISTORY_TURNS = 8
 MAX_TIMEOUT_SECONDS = (2**31 - 1) // 1000  # poll() accepts a signed 32-bit timeout in milliseconds.
 REASONING_DEFAULTS = {
     "abyss_reply_effort": "medium", "abyss_aux_effort": "none",
@@ -386,6 +387,10 @@ def generate_text(conf, messages, max_tokens=320, *, reasoning_effort=None, purp
     return text
 
 
+def protagonist_context(player):
+    return "\n".join(f"{label}：{player[key]}" for key, label in PROTAGONIST_FIELDS.items() if player.get(key))
+
+
 def character_context(p):
     text = "\n".join(f"{label}：{p[key]}" for key, label in [
         ("name", "名前"), ("role", "肩書き"), ("basics", "基本プロフィール"), ("personality", "性格"), ("style", "話し方"),
@@ -397,8 +402,7 @@ def character_context(p):
         text += "\n\n同席する人物：\n" + character_context(member)
     protagonist = p.get("protagonist")
     if protagonist:
-        text += "\n\n【主人公（ユーザーが演じる人物）】\n" + "\n".join(
-            f"{label}：{protagonist[key]}" for key, label in PROTAGONIST_FIELDS.items() if protagonist.get(key))
+        text += "\n\n【主人公（ユーザーが演じる人物）】\n" + protagonist_context(protagonist)
     return text
 
 
@@ -458,8 +462,10 @@ def transcript(history):
                      for role, content in history)
 
 
-def suggestion_text(item):
+def suggestion_text(item, player_name, speaker_label):
     if isinstance(item, dict):
+        if item.get("speaker", "user") not in ("user", "主人公", "ユーザー", player_name):
+            return None
         situation, reply = item.get("situation"), item.get("reply")
     elif isinstance(item, str):
         item = item.strip()
@@ -470,6 +476,8 @@ def suggestion_text(item):
     else:
         return None
     if not isinstance(situation, str) or not isinstance(reply, str):
+        return None
+    if speaker_label.search(situation) or speaker_label.search(reply):
         return None
     situation = " ".join(situation.splitlines()).strip().strip("*").strip()
     reply = " ".join(reply.splitlines()).strip()
@@ -485,7 +493,7 @@ def suggestion_text(item):
                     if i == len(reply) - 1:
                         reply = reply[1:-1].strip()
                     break
-    if situation and reply and "*" not in situation and "*" not in reply:
+    if situation and reply and "*" not in situation and "*" not in reply and not speaker_label.match(reply):
         text = f"*{situation}*\n{reply}"
         if len(text) <= 300:
             return text
@@ -494,8 +502,20 @@ def suggestion_text(item):
 
 def suggestions(conf, profile, history, target):
     instruction = conf["suggest_system"] + "\n\n" + SUGGEST_FORMAT
-    source = (character_context(profile) + "\n追加の会話ルール：" + profile.get("room_system", "") +
-              "\n宛先：" + target + "\nこれまでの会話：\n" + transcript(history))
+    scene = profile.copy()
+    player = scene.pop("protagonist", {}) or {}
+    player_name = player.get("name") or "主人公"
+    past = [{"側": "主人公" if role == "user" else "会話相手・物語", "本文": marked_narration(content)}
+            for role, content in history]
+    source = ("【候補の話者：ユーザーが演じる主人公】\n" + (protagonist_context(player) or "人物設定は未入力です。") +
+              "\n\n【会話相手と舞台の資料】\n" + character_context(scene) +
+              "\n部屋の設定：" + profile.get("room_system", "") +
+              "\n\n【これまでの会話】\n" + json.dumps(past, ensure_ascii=False) +
+              "\n\n次に発言する人：" + player_name + "（ユーザー）\n宛先：" + target)
+    names = [profile["name"], *(p["name"] for p in profile.get("companions", [])), player_name,
+             "主人公", "ユーザー", "会話相手", "アシスタント", "assistant", *NARRATOR_LABELS]
+    # Reject script-style speaker headings, while allowing the player to address a character by name.
+    speaker_label = re.compile(r"^[^\S\n]*(?:" + "|".join(re.escape(n) for n in names if n) + r")[^\S\n]*[：:「]", re.M)
     turns = [("system", instruction), ("user", source)]
     for _ in range(2):
         raw = generate_text(conf, turns, max_tokens=None)
@@ -505,10 +525,11 @@ def suggestions(conf, profile, history, target):
                 items = []
         except ValueError:
             items = [re.sub(r"^\s*(?:[-・]\s*|\*\s+|[1-3][.、)）]\s*)", "", line) for line in raw.splitlines()]
-        result = [text for item in items if (text := suggestion_text(item))]
+        result = [text for item in items if (text := suggestion_text(item, player_name, speaker_label))]
         if len(result) == 3 and len({text.split("\n", 1)[1] for text in result}) == 3:
             return result
-        turns = [*turns[:2], ("assistant", raw), ("user", '各案に {"situation":"短い状況補足","reply":"主人公の台詞"} の両方を記入し、異なる返信を3案そろえたJSON配列を返してください。')]
+        turns = [("system", instruction), ("user", source + "\n3案とも主人公が今から相手に送れる文章に書き直してください。"
+                  "各案の speaker は user とし、短い状況補足と、話者名を付けない主人公の台詞をそろえてください。")]
     raise EngineError("状況補足と主人公の台詞を含む返信候補が3件そろいませんでした。もう一度お試しください。")
 
 
@@ -694,7 +715,7 @@ def draw(conf, profile, history, description, size, *, scene=(), directions="", 
     elif refs:
         source.insert(0, f"参照画像と人物の対応：\n{manifest}")
     if history:
-        source.append("背景として参照する直前までの会話：\n" + transcript(history[-8:]))
+        source.append("背景として参照する直前までの会話：\n" + transcript(history[-IMAGE_HISTORY_TURNS:]))
     if scene:
         source.append("描きたい場面として選ばれた会話：\n" + transcript(scene))
     if description:

@@ -113,6 +113,65 @@ class TimelineTest(unittest.TestCase):
             .catch(e => document.body.textContent = 'TIMELINE FAIL ' + e.message);
         """)
 
+    def test_draw_from_old_message_and_chat_while_image_is_pending(self):
+        self.run_timeline_check("""
+        async function check() {
+            const wait = () => new Promise(resolve => setTimeout(resolve, 10));
+            const row = (id, role, content, kind='text', status='done', meta={}) => ({
+                id, role, content, kind, status, meta, created:'2026-12-04T11:00:00Z'
+            });
+            const history = Array.from({length: 15}, (_, i) => row('old' + i, i % 2 ? 'user' : 'assistant', '昔の場面' + i));
+            const image = row('job', 'user', '選んだ会話の場面', 'request', 'pending', {scene_message_ids:['old2']});
+            const chat = row('chat', 'user', '次の駅へ', 'text', 'pending');
+            let messages = [...history], imagePosts = 0, chatPosts = 0;
+            const room = {id:'room', profile:{name:'澪',companions:[]}, messages};
+            state.selected = room.id;
+            state.room = room;
+            window.fetch = async (path, options) => {
+                let result;
+                if (path === '/api/settings') result = {image_engine:'anima'};
+                else if (path.endsWith('/messages')) {
+                    const body = JSON.parse(options.body);
+                    if (body.kind === 'request') {
+                        if (body.scene_message_ids.join() !== 'old2') throw Error('wrong image source');
+                        imagePosts++;
+                        messages = [...messages, image];
+                    } else {
+                        if (body.content !== '次の駅へ') throw Error('wrong chat');
+                        chatPosts++;
+                        messages = [...messages, chat];
+                    }
+                    result = {id: messages.at(-1).id};
+                } else if (path.endsWith('/room')) result = {...room, messages:[...messages]};
+                else if (path.endsWith('/progress/job')) result = messages.slice(history.length);
+                else throw Error(path);
+                return {ok:true, json:async () => result};
+            };
+            renderMessages();
+            const open = async id => {
+                messageList.querySelector('[data-image-scene="' + id + '"]').click();
+                for (let i=0; !modal.open && i<15; i++) await wait();
+            };
+            $('message').value = '次の駅へ';
+            await open('old2');
+            if ($('sceneSource').value !== 'old2' || !$('scenePreview').textContent.includes('昔の場面2') ||
+                !$('sceneSource').querySelector('[value="old0"]')) throw Error('old messages not selectable');
+            $('imageForm').requestSubmit();
+            for (let i=0; modal.open && i<15; i++) await wait();
+            if (imagePosts !== 1 || $('send').disabled || $('ideasButton').disabled || $('message').value !== '次の駅へ' ||
+                !messageList.querySelector('[data-image-turn="job"]')) throw Error('image blocked chat or lost draft');
+            $('composer').requestSubmit();
+            for (let i=0; !pending() && i<15; i++) await wait();
+            if (chatPosts !== 1 || $('cancelTurn').hidden || document.querySelector('[data-action="image"]').disabled)
+                throw Error('chat did not start independently');
+            await open('old0');
+            if ($('sceneSource').value !== 'old0') throw Error('cannot choose scene during reply');
+            clearTimeout(state.timer);
+        }
+        check().then(() => document.body.textContent = 'TIMELINE PASS')
+            .catch(e => document.body.textContent = 'TIMELINE FAIL ' + e.message);
+        """)
+
     def test_reply_parameters_are_collapsed_and_specific_to_the_message(self):
         self.run_timeline_check("""
         try {

@@ -337,6 +337,7 @@ def entries(db, rid, starting_at=None):
         message = {**row, "meta": deepcopy(row["meta"])}
         del message["seq"]
         message["meta"].pop("_affinity_before", None)
+        message["meta"].pop("_image_context", None)
         if message["kind"] == "text" and message["role"] == "assistant" and not message["meta"].get("narrator"):
             partial = message["status"] in ("streaming", "interrupted")
             speaker = message["meta"].get("speaker")
@@ -404,26 +405,45 @@ def restore_affinity(db, rid, start, meta, cfg):
     row.update(score=score, learned=learned)
 
 
+def actionable_turn(db, rid, mid):
+    turn = db.message(rid, mid)
+    if turn and turn["role"] == "user":
+        if turn["kind"] == "request":
+            return turn
+        latest = next((m for m in reversed(db.messages(rid)) if m["role"] == "user" and m["kind"] != "request"), None)
+        if turn is latest:
+            return turn
+    raise Problem(409, "最新の会話か、操作したい画像生成を選んでください。")
+
+
 def rewind_turn(rid, mid, cancelling):
     with database() as db:
         profile = room_record(db, rid)["profile"]
         messages = db.messages(rid)
-        last = next((m for m in reversed(messages) if m["role"] == "user"), None)
-        if not last or last["id"] != mid:
-            raise Problem(409, "最新のやり取りを選んでください。")
+        last = actionable_turn(db, rid, mid)
         if cancelling != (last["status"] == "pending"):
             raise Problem(409, "生成状態が変わりました。最新の会話を確認してください。")
         configs = {p["id"]: p.get("affinity") or {} for p in cast(profile)}
-        images = ["/images/" + mid + ".png"] if last["kind"] == "request" else []
-        for row in reversed(messages):
-            if row["seq"] <= last["seq"]:
-                break
+        image_turn = last["kind"] == "request"
+        images = ["/images/" + mid + ".png"] if image_turn else []
+        owned = []
+        # Older replies without reply_to belong to the preceding request of their kind.
+        owner = mid
+        for row in messages[messages.index(last) + 1:]:
+            if (row["kind"] in ("request", "image")) != image_turn:
+                continue
+            if row["role"] == "user":
+                owner = row["id"]
+            elif row["meta"].get("reply_to", owner) == mid:
+                owned.append(row)
+        for row in reversed(owned):
             meta = row["meta"]
             if row["kind"] == "image":
                 images.append(meta.get("url"))
             if meta.get("affinity") and meta.get("speaker_id") in configs:
                 restore_affinity(db, rid, last["seq"], meta, configs[meta["speaker_id"]])
-        del messages[messages.index(last):]
+        removed = {mid, *(row["id"] for row in owned)}
+        db.rooms[rid]["messages"] = [m for m in messages if m["id"] not in removed]
         mark_unused_images(db, images)
         db.rooms[rid]["updated"] = now()
     if cancelling:
@@ -552,6 +572,7 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
                 anchor = db.message(rid, mid)
                 anchor["status"] = "done"
                 anchor["meta"].pop("directions", None)
+                anchor["meta"].pop("_image_context", None)
                 # A speaker may have been removed since the failed attempt.
                 db.rooms[rid]["messages"] = [m for m in db.messages(rid) if not (
                     m["status"] == "interrupted" and m["meta"].get("reply_to") == mid)]
@@ -563,7 +584,8 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
                         tmp.replace(path)
                     finally:
                         tmp.unlink(missing_ok=True)
-                    insert_message(db, rid, "assistant", "image", content, meta=image_meta)
+                    caption = anchor["meta"].get("scene_excerpt", content) if content == SELECTED_SCENE_CAPTION else content
+                    insert_message(db, rid, "assistant", "image", caption, meta=image_meta)
                 db.rooms[rid]["updated"] = now()
     except generation.Cancelled:
         return
@@ -603,7 +625,7 @@ def named_turn(row, profile, *, for_story=False):
     return row["role"], message
 
 
-def recent_history(db, rid, profile, before=None, *, for_story=False):
+def recent_history(db, rid, profile, before=None, *, for_story=False, limit=None):
     # A failed group turn may already have finished, visible replies to this user message.
     turns = []
     next_reply_to = None
@@ -614,7 +636,9 @@ def recent_history(db, rid, profile, before=None, *, for_story=False):
             turn = named_turn(row, profile, for_story=for_story)
             if turn[1].strip():
                 turns.append(turn)
-        if done:
+                if limit is not None and len(turns) >= limit:
+                    break
+        if done and row["kind"] not in ("request", "image"):
             next_reply_to = row["meta"].get("reply_to")
     return turns[::-1]
 
@@ -660,17 +684,18 @@ def enqueue(rid, body):
     with database() as db:
         profile = room_record(db, rid)["profile"]
         messages = db.messages(rid)
-        if any(m["status"] == "pending" for m in messages):
-            raise Problem(409, "このチャットでは生成中です。")
         conf = get_settings(db)
         target = body.get("target", "auto")
         retry = body.get("retry")
+        last = actionable_turn(db, rid, retry) if retry else None
+        kind = last["kind"] if last else body.get("kind")
+        if kind != "request" and any(m["status"] == "pending" and m["kind"] != "request" for m in messages):
+            raise Problem(409, "このチャットでは返信を生成中です。")
         before = None
         completed = []
         if retry:
-            last = next((m for m in reversed(messages) if m["role"] == "user"), None)
-            if not last or last["id"] != retry or last["status"] != "failed":
-                raise Problem(409, "最新の失敗したリクエストを選んでください。")
+            if last["status"] != "failed":
+                raise Problem(409, "失敗したリクエストを選んでください。")
             mid, kind, content = last["id"], last["kind"], last["content"]
             meta = last["meta"]
             if "moss_references" in meta:
@@ -721,17 +746,27 @@ def enqueue(rid, body):
             if scene_ids:
                 meta["scene_message_ids"] = scene_ids
             mid = insert_message(db, rid, "user", kind, content, "pending", meta)
+            meta = db.message(rid, mid)["meta"]
         if retry and kind == "request" and conf["image_engine"] == "moss" and "moss_references" not in meta:
             meta["moss_references"] = resolve_moss_refs(db, None, engine.image_refs(profile))
         scene = []
-        if scene_ids:
+        saved_scene = meta.get("_image_context")
+        if scene_ids and not saved_scene:
             rows = [m for m in messages if m["kind"] == "text" and m["status"] == "done" and m["id"] in scene_ids]
             if len(rows) != len(scene_ids):
                 raise Problem(400, "選んだ会話が見つかりません。場面を選び直してください。")
             scene = [named_turn(row, profile) for row in rows]
             before = rows[0]["seq"]
+            excerpt = " ".join(scene[-1][1].split())
+            meta["scene_excerpt"] = excerpt[:80] + ("…" if len(excerpt) > 80 else "")
         for_story = kind in ("text", "continue")
-        history = recent_history(db, rid, profile, before, for_story=for_story)
+        if saved_scene:
+            history, scene = saved_scene["history"], saved_scene["scene"]
+        else:
+            history = recent_history(db, rid, profile, before, for_story=for_story,
+                                     limit=engine.IMAGE_HISTORY_TURNS if kind == "request" else None)
+            if kind == "request":
+                meta["_image_context"] = {"history": history, "scene": scene}
         if for_story:
             history.append(("user", CONTINUE_SCENE if kind == "continue" else content))
             history.extend(named_turn(row, profile, for_story=True) for row in completed)

@@ -254,21 +254,22 @@ function toggleNotebookPanel() {
     $(collapsed ? 'expandNotebook' : 'collapseNotebook').focus({ preventScroll: true });
     localStorage.setItem('lunaria-notebook-collapsed', String(collapsed));
 }
-function pending() { return state.room?.messages.some(m => m.status === 'pending'); }
+function latestChatTurn() { return state.room?.messages.findLast(m => m.role === 'user' && m.kind !== 'request'); }
+function pending() { return latestChatTurn()?.status === 'pending'; }
 function updateComposer() {
     const blocked = !state.room || pending() || state.sending;
     $('send').hidden = Boolean(pending());
     $('cancelTurn').hidden = !pending();
     $('cancelTurn').disabled = state.sending;
-    $('undoTurn').hidden = Boolean(pending()) || !state.room?.messages.some(m => m.role === 'user');
+    $('undoTurn').hidden = Boolean(pending()) || !latestChatTurn();
     $('undoTurn').disabled = state.sending;
     $('ideasButton').disabled = Boolean(blocked || state.ideasLoading);
     const continuing = !$('message').value.trim();
     $('send').disabled = blocked;
     $('send').querySelector('span').textContent = continuing ? '続きを描く' : '送信';
     $('send').setAttribute('aria-label', continuing ? '会話の続きを描く' : 'メッセージを送信');
-    document.querySelectorAll('[data-action="image"]').forEach(b => b.disabled = blocked);
-    document.querySelectorAll('[data-retry]').forEach(b => b.disabled = blocked);
+    document.querySelectorAll('[data-action="image"], [data-image-scene], [data-image-turn]').forEach(b => b.disabled = !state.room || state.sending);
+    document.querySelectorAll('[data-retry]').forEach(b => b.disabled = b.hasAttribute('data-image-retry') ? state.sending : blocked);
 }
 function messageText(message) {
     if (!message.parts)
@@ -342,7 +343,8 @@ function renderMessages(forceBottom = false, start = 0) {
     const preceding = r.messages[start - 1];
     const anchor = preceding && messageList.querySelector('[data-message="' + preceding.id + '"]');
     if (!anchor) start = 0;
-    const latestUser = r.messages.filter(m => m.role === 'user').at(-1);
+    const latestUser = latestChatTurn();
+    const byId = new Map(r.messages.map(m => [m.id, m]));
     const failed = latestUser?.status === 'failed' ? latestUser : null;
     const retryAt = failed && (r.messages.findLast(m => m.meta.reply_to === failed.id) || failed);
     const expanded = new Set(Array.from(messageList.querySelectorAll('.reply-parameters[open]'),
@@ -355,8 +357,10 @@ function renderMessages(forceBottom = false, start = 0) {
             header = '<div class="date-line">' + day + '</div>';
             lastDay = day;
         }
+        const drawScene = m.kind === 'text' && m.status === 'done' ? '<button type="button" class="text-link draw-scene" data-image-scene="' +
+            esc(m.id) + '">' + icon('image') + 'この場面を画像にする</button>' : '';
         if (m.meta.narrator)
-            return header + '<article class="story-opening" data-message="' + m.id + '"><h3>物語の導入</h3><p>' + messageText(m) + '</p></article>';
+            return header + '<article class="story-opening" data-message="' + m.id + '"><h3>物語の導入</h3><p>' + messageText(m) + '</p>' + drawScene + '</article>';
         let content = '';
         if (m.status === 'pending') {
             const note = m.meta.retried ? (m.kind === 'request' ? '画像生成を再試行しています…' : '返信を再試行しています…') :
@@ -365,6 +369,20 @@ function renderMessages(forceBottom = false, start = 0) {
         }
         if (m.status === 'failed' && m !== failed)
             content += '<p class="msg-note error">' + esc(m.detail) + '</p>';
+        if (m.kind === 'image' || m.kind === 'request') {
+            const request = user ? m : byId.get(m.meta.reply_to);
+            const source = request?.meta.scene_message_ids?.find(id => byId.has(id));
+            if (m.kind === 'request' && m.meta.scene_excerpt)
+                content += '<p class="msg-note">' + esc(m.meta.scene_excerpt) + '</p>';
+            if (source)
+                content += '<button type="button" class="text-link" data-jump-scene="' + esc(source) + '">元の発言へ</button> ';
+            if (m.kind === 'request') {
+                if (m.status === 'failed')
+                    content += '<button type="button" class="secondary" data-image-retry data-retry="' + esc(m.id) + '">画像生成を再試行</button> ';
+                content += '<button type="button" class="text-link" data-image-turn="' + esc(m.id) + '">' +
+                    (m.status === 'pending' ? '画像生成をキャンセル' : 'この画像生成を取り消す') + '</button>';
+            }
+        }
         if (m.status === 'interrupted') {
             const retrying = latestUser?.status === 'pending' && m.meta.reply_to === latestUser.id;
             content += retrying ? '<p class="msg-note" role="status">新しい返信を待っています…</p>' :
@@ -372,7 +390,8 @@ function renderMessages(forceBottom = false, start = 0) {
         }
         if (m === retryAt)
             content += '<p class="msg-note error">' + esc(failed.detail) + '</p><button type="button" class="secondary" data-retry="' +
-                esc(failed.id) + '">' + (failed.kind === 'request' ? '画像生成を再試行' : '返信を再試行') + '</button>';
+                esc(failed.id) + '">返信を再試行</button>';
+        content += drawScene;
         if (m.kind === 'continue')
             return header + '<div data-message="' + m.id + '"' + (content ? '' : ' hidden') + '>' + content + '</div>';
         if (!user && m.kind === 'text') {
@@ -398,11 +417,11 @@ function schedule() {
     const start = state.room?.messages.findIndex(m => m.status === 'pending') ?? -1;
     if (start < 0)
         return;
-    const rid = state.selected, ver = state.selecting, job = state.room.messages[start];
+    const room = state.room, rid = state.selected, ver = state.selecting, job = room.messages[start];
     state.timer = setTimeout(async () => {
         try {
             const tail = await api('/api/rooms/' + rid + '/progress/' + job.id);
-            if (ver !== state.selecting)
+            if (ver !== state.selecting || room !== state.room)
                 return;
             const messages = state.room.messages;
             if (messages[start]?.id !== job.id || messages[start].status !== 'pending')
@@ -443,12 +462,13 @@ function schedule() {
         }
         if (ver === state.selecting)
             schedule();
-    }, job.kind === 'request' ? 1050 : 220);
+    }, pending() ? 220 : 1050);
 }
 async function postMessage(body) {
-    if (!state.room || pending() || state.sending)
+    const isImage = body.kind === 'request' || (body.retry && state.room?.messages.find(m => m.id === body.retry)?.kind === 'request');
+    if (!state.room || (!isImage && pending()) || state.sending)
         return;
-    clearIdeas();
+    if (!isImage) clearIdeas();
     const rid = state.selected, ver = state.selecting;
     state.sending = true;
     updateComposer();
@@ -467,7 +487,7 @@ async function postMessage(body) {
             return;
         state.room = room;
         renderRoom();
-        renderMessages(true);
+        renderMessages(!isImage);
         schedule();
     }
     finally {
@@ -475,8 +495,7 @@ async function postMessage(body) {
         updateComposer();
     }
 }
-async function rewindTurn(cancelling) {
-    const turn = state.room?.messages.findLast(m => m.role === 'user');
+async function rewindTurn(cancelling, turn = latestChatTurn()) {
     if (!turn || state.sending || cancelling !== (turn.status === 'pending'))
         return;
     const rid = state.selected, version = ++state.selecting;
@@ -1045,12 +1064,12 @@ function latestExchange(messages) {
     }
     return turns;
 }
-async function imageForm() {
-    if (!state.room || pending())
+async function imageForm(sceneId = '') {
+    if (!state.room)
         return;
-    const rid = state.selected;
+    const rid = state.selected, version = state.selecting;
     const conf = await api('/api/settings');
-    if (rid !== state.selected || !state.room || pending()) return;
+    if (version !== state.selecting || !state.room) return;
     const anima = conf.image_engine === 'anima';
     const moss = conf.image_engine === 'moss';
     const refs = anima ? [] : cast(state.room.profile).filter(c => c.reference);
@@ -1061,17 +1080,22 @@ async function imageForm() {
         $('registerRef').onclick = () => characterForm('edit');
         return;
     }
-    const turns = latestExchange(state.room.messages);
+    const turns = state.room.messages.filter(m => m.kind === 'text' && m.status === 'done');
+    const recent = latestExchange(state.room.messages);
+    if (sceneId && !turns.some(m => m.id === sceneId))
+        throw Error('選んだ発言が見つかりません。場面を選び直してください。');
     const speaker = m => m.meta.narrator ? '物語の導入' : m.role === 'user' ? (state.room.profile.protagonist?.name || 'あなた') : m.meta.speaker || state.room.profile.name;
-    const options = turns.map(m => {
+    const options = [...turns].reverse().map(m => {
         const line = Array.from((m.parts?.join('') || m.content).trim().replace(/\s+/g, ' '));
         const excerpt = line.slice(0, 28).join('') + (line.length > 28 ? '…' : '');
         const names = m.role === 'assistant' && !m.meta.narrator
             ? [...new Set(replySegments(m).map(s => s.narrator ? 'ナレーション' : speaker(m)))].join('・') : speaker(m);
         return '<option value="' + esc(m.id) + '">' + esc(names + ' · ' + excerpt) + '</option>';
     }).join('');
-    const picker = turns.length ? '<label class="field"><span>描きたい場面</span><select id="sceneSource"><option value="recent">直前の会話を使う</option>' +
-        options + '<option value="manual">場面を自分で指定する</option></select></label><div id="scenePreview" class="scene-preview"></div>' : '';
+    const picker = turns.length ? '<label class="field"><span>描きたい場面</span><select id="sceneSource">' +
+        (recent.length ? '<option value="recent">直前の会話を使う</option>' : '') +
+        '<option value="manual">場面を自分で指定する</option><optgroup label="会話履歴（新しい順）">' + options +
+        '</optgroup></select></label><div id="scenePreview" class="scene-preview"></div>' : '';
     const manifest = '<div class="ref-manifest">' + refs.map((c, i) => '<div><img alt="" src="/refs/' + esc(c.reference) + '.png"><span>&lt;Picture ' + (i + 1) + '&gt; · ' + esc(c.name) + '</span></div>').join('') + '</div>';
     const imageInfo = anima ? 'Anima · ' + (conf.anima_lora_enabled ? 'LoRA ' + esc(conf.anima_lora) + '（強度 ' + esc(conf.anima_strength) + '）' : 'LoRA なし') :
         moss ? 'SnapRef Moss' : 'MiniMax H3 Image · 参照画像 ' + refs.length + '枚';
@@ -1086,7 +1110,7 @@ async function imageForm() {
         name: c.name, reference: c.reference, url: '/refs/' + c.reference + '.png'
     })), true) : null;
     function chosenTurns() {
-        return source?.value === 'recent' ? turns : turns.filter(m => m.id === source?.value);
+        return source?.value === 'recent' ? recent : turns.filter(m => m.id === source?.value);
     }
     function updateScene() {
         const selected = chosenTurns(), manual = !selected.length, input = $('f-content');
@@ -1104,8 +1128,10 @@ async function imageForm() {
             }).join('');
         }
     }
-    if (source)
+    if (source) {
+        if (sceneId) source.value = sceneId;
         source.onchange = updateScene;
+    }
     updateScene();
     onForm('imageForm', async (form, fd) => {
         const body = { kind: 'request', content: fd.get('content') || '', size: fd.get('size'),
@@ -1428,6 +1454,15 @@ document.addEventListener('click', async (e) => {
             return await getIdeas();
         if (b.dataset.retry)
             return await postMessage({ retry: b.dataset.retry });
+        if (b.dataset.imageScene)
+            return await imageForm(b.dataset.imageScene);
+        if (b.dataset.jumpScene)
+            return messageList.querySelector('[data-message="' + b.dataset.jumpScene + '"]')?.scrollIntoView({ block: 'center' });
+        if (b.dataset.imageTurn) {
+            const turn = state.room?.messages.find(m => m.id === b.dataset.imageTurn);
+            if (turn) await rewindTurn(turn.status === 'pending', turn);
+            return;
+        }
         if (b.dataset.show) {
             const m = state.room.messages.find(x => x.id === b.dataset.show);
             return lightbox({ caption: m.content, ...m.meta });

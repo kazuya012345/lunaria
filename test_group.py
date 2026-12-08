@@ -577,6 +577,7 @@ class GroupTest(unittest.TestCase):
         target = profile["companions"][0]
         with app.database() as db:
             rid = app.create_room(db, profile, "stars")
+            app.insert_message(db, rid, "user", "text", "僕もここで待ちます。")
             app.insert_message(db, rid, "assistant", "text", "傘はある？", meta={"speaker":target["name"]})
             before = app.entries(db, rid)
         route = "/api/rooms/" + rid + "/suggestions"
@@ -594,11 +595,31 @@ class GroupTest(unittest.TestCase):
         self.assertIn("主人公自身", instruction)
         for part in ("泉", "僕。丁寧に話す。", "宛先：" + target["name"], "傘はある？"):
             self.assertIn(part, source)
+        self.assertIn('"側": "主人公", "本文": "僕もここで待ちます。"', source)
+        self.assertIn('"側": "会話相手・物語", "本文": "' + target["name"] + '：傘はある？"', source)
         with app.database() as db:
             self.assertEqual(app.entries(db, rid), before)
         with patch.object(engine, "generate_text", return_value=json.dumps([{"situation":"雨音が響く。","reply":"「」"}] * 3)) as model:
             self.assertEqual(self.api("POST", route, {"target":"auto"})[0], 502)
             self.assertEqual(model.call_count, 2)
+
+    def test_suggestions_retry_other_speakers_with_an_unnamed_player(self):
+        correct = [{"speaker": "user", "situation": "切符を取り出す。", "reply": line} for line in
+                   ("カイ、乗り場はどこですか？", "ここで待ってもいいですか？", "次は何時ですか？")]
+        for other in ({"speaker": "assistant", "reply": "お客様、こちらへ。"},
+                      {"speaker": "ユイ", "reply": "切符を拝見します。"},
+                      {"reply": "カイ：「もうすぐ出ます」"},
+                      {"speaker": "user", "reply": "どこですか？\nユイ「こちらへ」"}):
+            with self.subTest(other=other):
+                bad = [{"situation": "改札を見る。", **other}, *correct[1:]]
+                with patch.object(engine, "generate_text", side_effect=[json.dumps(bad), json.dumps(correct)]) as model:
+                    code, result = self.api("POST", "/api/rooms/" + self.room + "/suggestions", {"target": "all"})
+                self.assertEqual(code, 200)
+                self.assertEqual(result["suggestions"], ["*切符を取り出す。*\n" + item["reply"] for item in correct])
+                self.assertEqual(model.call_count, 2)
+                repair = model.call_args.args[1][-1][1]
+                self.assertIn("発言する人：主人公（ユーザー）", repair)
+                self.assertIn("宛先：全員", repair)
 
     def test_reply_and_auxiliary_effort_in_model_requests(self):
         history = [("user", "こんにちは")]
@@ -1765,6 +1786,77 @@ class GroupTest(unittest.TestCase):
                     self.assertEqual(result["meta"]["prompt"].startswith(prompt), bool(directions))
                     self.assertNotIn("この画像への追加指示", result["meta"]["prompt"])
                     self.assertEqual(graph["ref_1"]["inputs"]["image"], "ref.png")
+
+    def test_image_and_chat_can_finish_and_rewind_independently(self):
+        with app.database() as db:
+            self.room = app.create_room(db, {**self.profiles, "companions": [], "reference": "a"*64}, "stars")
+            scene = app.insert_message(db, self.room, "assistant", "text", "灯台の灯がともった。")
+        path = "/api/rooms/" + self.room
+        drawing, release_image = threading.Event(), threading.Event()
+        replying, release_reply = threading.Event(), threading.Event()
+
+        def draw(*args, **kwargs):
+            drawing.set()
+            self.assertTrue(release_image.wait(5))
+            self.assertIn("灯台", kwargs["scene"][0][1])
+            return b"\x89PNG\r\n\x1a\n", "Lighthouse"
+
+        def reply(*args, **kwargs):
+            replying.set()
+            self.assertTrue(release_reply.wait(5))
+            return "見えたよ。"
+
+        with patch.object(engine, "draw", side_effect=draw), patch.object(engine, "reply", side_effect=reply):
+            try:
+                image = app.enqueue(self.room, {"kind": "request", "scene_message_ids": [scene]})["id"]
+                self.assertTrue(drawing.wait(2))
+                with patch.object(engine, "reply", return_value="港が見えてきた。"):
+                    continuation = app.enqueue(self.room, {"kind":"text", "content":""})["id"]
+                    turns = self.wait(continuation)
+                self.assertEqual(next(m["status"] for m in turns if m["id"] == image), "pending")
+                self.assertEqual(self.api("POST", path + "/undo", {"message": continuation})[0], 200)
+                chat = app.enqueue(self.room, {"kind": "text", "content": "見えた？"})["id"]
+                self.assertTrue(replying.wait(2))
+                self.assertEqual(self.api("POST", path + "/messages", {"kind":"text", "content":"もう一回"})[0], 409)
+                with patch.object(engine, "suggestions", return_value=["案"]*3):
+                    self.assertEqual(self.api("POST", path + "/suggestions", {})[0], 200)
+                second = app.enqueue(self.room, {"kind": "request", "scene_message_ids": [scene]})["id"]
+                self.assertEqual(self.api("POST", path + "/cancel", {"message": second})[0], 200)
+                release_image.set()
+                turns = self.wait(image)
+                self.assertEqual(next(m["status"] for m in turns if m["id"] == chat), "pending")
+                picture, = [m for m in turns if m["kind"] == "image"]
+                self.assertEqual(picture["meta"]["reply_to"], image)
+                self.assertEqual(self.api("POST", path + "/cancel", {"message": chat})[0], 200)
+            finally:
+                release_image.set()
+                release_reply.set()
+            chat = app.enqueue(self.room, {"kind": "text", "content": "出発しよう"})["id"]
+            self.wait(chat)
+            self.assertEqual(self.api("POST", path + "/undo", {"message": image})[0], 200)
+            remaining = self.api("GET", path)[1]["messages"]
+            self.assertEqual([m["kind"] for m in remaining], ["text", "text", "text"])
+            self.assertEqual(remaining[-1]["meta"]["reply_to"], chat)
+            self.assertFalse((app.DATA / picture["meta"]["url"].lstrip("/")).exists())
+
+    def test_image_retry_after_rewinding_its_source_uses_original_scene(self):
+        with app.database() as db:
+            self.room = app.create_room(db, {**self.profiles, "companions": [], "reference": "a"*64}, "stars")
+            app.insert_message(db, self.room, "assistant", "text", "夕方の駅")
+            source = app.insert_message(db, self.room, "user", "text", "駅の時計を見る。")
+        path = "/api/rooms/" + self.room
+        with patch.object(engine, "draw", side_effect=[engine.EngineError("offline"), (b"\x89PNG\r\n\x1a\n", "clock")]) as draw:
+            image = app.enqueue(self.room, {"kind": "request", "scene_message_ids": [source]})["id"]
+            self.wait(image, "failed")
+            self.assertEqual(self.api("POST", path + "/undo", {"message": source})[0], 200)
+            with patch.object(engine, "reply", return_value="こんにちは"):
+                self.wait(app.enqueue(self.room, {"kind": "text", "content":"翌日の会話"})["id"])
+            self.wait(app.enqueue(self.room, {"retry": image})["id"])
+        first, second = draw.call_args_list
+        self.assertEqual(first.args[2], second.args[2])
+        self.assertEqual(first.kwargs["scene"], second.kwargs["scene"])
+        self.assertEqual(second.kwargs["scene"], [("user", "駅の時計を見る。")])
+        self.assertNotIn("翌日", str(second.args[2]))
 
     def test_failed_scene_reuses_only_its_own_directions(self):
         with app.database() as db:
