@@ -32,12 +32,14 @@ def without_speaker_label(text, name):
 NARRATION = re.compile(r"(?<![\\*])\\?\*(?!\*)([^*]+?)\\?\*(?!\*)")
 OPEN_NARRATION = re.compile(r"(?<![\\*])\\?\*(?!\*)([^*]*)\Z")
 QUOTED_SPEECH = re.compile(r"(?:^|(?<=[。！？!?]))([ \t　]*「[^「」]+」(?:[ \t　]*「[^「」]+」)*)(?!って|という)", re.M)
-CONTINUE_SCENE = """【物語の進行指示】主人公から新しい発言や行動はありません。直前の場面を受けて、会話相手の台詞や動作、周囲の情景で物語を自然に一歩進めてください。会話が始まる前なら人物・舞台設定から場面を書き起こします。主人公の台詞や決断はユーザーに委ね、応じられるところで止めてください。好感度の判定では過去の言動を重ねて評価せず、今回の変化量は0とします。"""
+CONTINUE_SCENE = """【物語の進行指示】今回はユーザーからの追加入力がありません。直前の場面を受けて、会話や動作、周囲の情景で物語を自然に一歩進めてください。会話が始まる前なら人物・舞台設定から書き起こします。必要に応じて主人公の短い台詞も織り交ぜ、次の選択はユーザーに委ねてください。好感度の判定では過去の言動を重ねて評価せず、今回の変化量は0とします。"""
+PLAYER_CUE = "【主人公】"
+PLAYER_RULE = f"""会話の流れに必要なら、相づち、問い返し、気づいたことを伝える一言など、主人公の台詞も補ってください。主人公の設定・一人称・直前のユーザーの言葉に合わせ、その台詞だけは独立した行に {PLAYER_CUE}「台詞」 と書きます。次の行は通常の書式に戻ります。ユーザーが沈黙や行動を指定したらそれに従い、重要な決断や同意はユーザーが答えられるところで止めてください。"""
+STORY_LENGTH_RULE = """一つの場面につき、ナレーション（地の文）と声に出す台詞を合わせて、本文を必ず10行以上書いてください。1行にはひとつの発言、仕草、または情景の変化を置き、その都度改行します。空行・話者名・区切り記号は行数に含めません。複数人が話す場合は全員の本文の合計で数えます。各行で新しい反応や変化を描き、同じ内容の言い換えや行番号は入れません。"""
 NARRATION_RULE = """【会話の書式】
 単独の半角 * で囲まれた部分は、動作・表情・周辺の情景・心情を記す地の文です。登場人物は見聞きできた出来事に反応します。内心の記述を聞こえた台詞として扱わないでください。
-返答の本文は、声に出す台詞を「」で、動作や情景を * と * で囲んで書きます。本文の各行に人物名や見出しは付けません。例：
-「寒いね」
-*そっと窓を閉めた。*"""
+返答の本文は、台詞の行を「」で、地の文の行をそれぞれ半角の * と * で囲みます。本文の各行に人物名や見出しは付けません。
+""" + STORY_LENGTH_RULE + "\n" + PLAYER_RULE
 
 
 def reply_parts(text, *, partial=False):
@@ -65,6 +67,82 @@ def reply_parts(text, *, partial=False):
 NARRATOR_LABELS = ("ナレーション", "地の文")
 
 
+def player_segments(text, *, partial=False):
+    """Expose attributed lines in an assistant reply, including during streaming."""
+    hidden_cue = False
+    if partial:
+        head, newline, tail = text.rpartition("\n")
+        if tail.strip() and PLAYER_CUE.startswith(tail.strip()):
+            text = head + newline
+            hidden_cue = True
+    if PLAYER_CUE not in text and not hidden_cue:
+        return None
+    sections = []
+
+    def append(kind, passage):
+        passage = passage.strip()
+        if kind == "protagonist" and passage.startswith("「") and (passage.endswith("」") or partial):
+            passage = passage[1:].removesuffix("」").strip()
+        if not passage:
+            return
+        if sections and sections[-1]["kind"] == kind:
+            sections[-1]["text"] += "\n" + passage
+        else:
+            sections.append({"kind": kind, "text": passage})
+
+    chunks = re.split(r"^[ \t　]*" + re.escape(PLAYER_CUE) + r"[ \t　]*([^\r\n]*)", text, flags=re.M)
+    for i, chunk in enumerate(chunks):
+        if i % 2:
+            append("protagonist", chunk)
+        else:
+            for j, part in enumerate(reply_parts(chunk, partial=partial and i == len(chunks) - 1)):
+                append("narrator" if j % 2 else "speaker", part)
+    return sections
+
+
+def opening_labels(names):
+    """Match full names and unambiguous components such as ミゼル in ミゼル・ネクロリア."""
+    aliases = {}
+    for name in names:
+        for label in {name, *re.split(r"[・\s]+", name)} - {""}:
+            aliases[label] = name if label not in aliases else None
+    aliases.update({name: name for name in names if name and names.count(name) == 1})
+    return {key: value for key, value in aliases.items() if value}
+
+
+def opening_script(text, names):
+    """Read explicitly attributed dialogue and surrounding prose in source order."""
+    labels = opening_labels(names)
+    choices = "|".join(re.escape(s) for s in sorted([*labels, *NARRATOR_LABELS], key=len, reverse=True))
+    heading = re.compile(r"^[ \t　]*(?:(?P<player>" + re.escape(PLAYER_CUE) +
+                         r")(?=[ \t　]*「)|(?:#{1,6}[ \t]+)?(?:\*\*)?【?(?P<label>" + choices +
+                         r")】?(?:\*\*)?[ \t　]*(?:[：:][ \t　]*|(?=\r?$)))", re.M)
+    matches = list(heading.finditer(text))
+    parts = []
+
+    def append(name, body):
+        body = body.strip()
+        if body:
+            parts.append((name, body))
+
+    if matches:
+        append(None, text[:matches[0].start()])
+    for index, match in enumerate(matches):
+        end = matches[index + 1].start() if index + 1 < len(matches) else len(text)
+        body = text[match.end():end].strip()
+        name = PLAYER_CUE if match["player"] else labels.get(match["label"])
+        if name and body:
+            separator = r"\r?\n" if match["player"] else r"\r?\n[ \t　]*\r?\n"
+            paragraphs = re.split(separator, body, maxsplit=1)
+            for i, passage in enumerate(reply_parts(paragraphs[0])):
+                append(None if i % 2 else name, passage)
+            if len(paragraphs) == 2:
+                append(None, paragraphs[1])
+        else:
+            append(None, body)
+    return parts if any(name for name, _ in parts) else []
+
+
 def clean_reply(text, speaker, *, partial=False):
     """Recover story text when a model echoes display headings at line starts."""
     if partial:
@@ -76,6 +154,7 @@ def clean_reply(text, speaker, *, partial=False):
         return text
     colon = r"[ \t　]*[：:][ \t　]*"
     headings = "(?P<narrator>" + "|".join(NARRATOR_LABELS) + ")" + colon
+    headings += "|(?P<player>" + re.escape(PLAYER_CUE) + ")"
     if speaker:
         headings = "(?:" + re.escape(speaker) + colon + ")+|" + headings
     matches = list(re.finditer(r"^[ \t　]*(?:" + headings + ")", text, re.M))
@@ -89,7 +168,9 @@ def clean_reply(text, speaker, *, partial=False):
         body = hard_break.sub("", text[match.end():end]).strip()
         if not body:
             continue
-        if match["narrator"] and "*" not in body:
+        if match["player"]:
+            body = PLAYER_CUE + body
+        elif match["narrator"] and "*" not in body:
             parts = reply_parts(body)
             if len(parts) == 1 and not body.startswith("「"):
                 body = "*" + body + "*"
@@ -108,11 +189,11 @@ DEFAULT_SYSTEM = """あなたは対話小説を書きます。台詞も地の文
 
 一回の返答は、今回の話者の視点から描くひとつの場面です。相手の言葉を受け止め、その人物なら何に気づき、どう応じるかを、直前の出来事や二人の関係に照らして考えてください。読者には完成した物語の本文だけを届けます。
 
-相手の「ただいま」「寒いね」といった一言にも、台詞と地の文を織り交ぜ、普段は二〜四段落ほどで応じます。台詞は「」でくくり、人物設定にある一人称、呼び方、口調を使います。寡黙な人物なら台詞は短いまま、返事までの間や手の動きにその人らしさを託してください。
+相手の「ただいま」「寒いね」といった一言にも、台詞と地の文を織り交ぜて応じます。台詞は「」でくくり、人物設定にある一人称、呼び方、口調を使います。寡黙な人物なら台詞は短いまま、返事までの間や手の動きにその人らしさを託してください。
 
 光や物音、温度、手にした物の感触などから、その瞬間に話者の注意を引く細部を一つか二つ選びます。たとえば寒さに気づいた人物が、ストーブの前に置いていた自分の椅子を相手の方へ押し出す。そんな具体的な動きを通じて、景色と気持ちが一緒に伝わるようにします。描写の順序や長さは場面の呼吸に合わせてください。
 
-場所、時刻、人物の位置、固定メモやこれまでの約束を引き継ぎます。複数人がいる場面では、直前の話者が描いたことの続きを、自分の視点で少し進めます。ユーザーやほかの人物の台詞・内心・行動は本人に委ねてください。返答の終わりには、相手が言葉や行動を返せる余地を残します。"""
+場所、時刻、人物の位置、固定メモやこれまでの約束を引き継ぎます。複数人がいる場面では、直前の話者が描いたことの続きを、自分の視点で少し進めます。返答の終わりには、相手が言葉や行動を返せる余地を残します。"""
 
 
 def system_message(rules, character):
@@ -137,7 +218,9 @@ MINIMAX_DIRECTOR = """You write image-edit instructions for MiniMax H3 Image ins
 MiniMax receives actual reference images in numbered slots. The separate reference manifest maps each character name to an exact token such as <Picture 1>. Use only tokens from this manifest, with this exact spelling and numbering. You receive character descriptions and the manifest; the image model receives the pixels. Do not claim to see details absent from the descriptions.
 Write one clear English scene instruction. Identify depicted characters using their assigned reference tokens. Preserve each person's face, hair, and identity, keep outfits unless the scene requests a change. Specify who is doing what, their relative positions, viewpoint, setting and lighting. Keep the characters distinct. A reference is an identity guide, not a request to copy the portrait background or include everyone in the scene. Dialogue is context, not text to print. Output only the image instruction. Example for two references: Place the person from <Picture 1> on the left holding an atlas and the person from <Picture 2> on the right leaning over it; preserve each face and hairstyle. Use warm lamplight in the shared reading room."""
 
-SCENE_RULE = """描く対象は選ばれた会話または依頼者が指定した場面です。前後に複数の出来事があれば、その場面をよく表す一瞬に絞ります。直前までの会話と舞台設定から、その時点の場所、光、手にした物、人物の位置を引き継ぎ、追加の演出指定を反映してください。
+SCENE_RULE = """選ばれた会話の最後の発言を描写時点とし、その発言で起きた変化も反映した一瞬を描いてください。選ばれた会話は描く対象を示す抜粋です。場面を自由に指定された場合はその説明に従い、省略された描写を依頼時点までの会話から補ってください。
+描写時点から会話を遡り、場所、時間帯、天候、同席者と各人の服装・持ち物・位置・姿勢について、それぞれ最後に確定した状態を特定してください。着替え、物の受け渡し、移動や退場などの変化は、次に変わるまで引き継ぎます。予定・仮定・否定・回想と実際に起きた出来事を区別してください。
+会話で確定した変化は今回の絵への指定として扱い、人物設定・舞台設定・参照画像はその時点で変わっていない特徴を補うために使ってください。画像プロンプトには描写時点で見える状態だけを書き、判断過程や変化の履歴は含めません。
 [地の文] と [/地の文] の間には動作・情景・心情が記されています。話者と動作の主を読み分け、気持ちは目線や表情など絵に見える形で表します。台詞は雰囲気を読み取る手がかりにし、字幕や吹き出しを求められた場合だけ画面に文字を入れてください。完成した画像生成プロンプトだけを返してください。"""
 
 IMAGE_DIRECTIONS_RULE = """今回の絵で最優先するのは「この画像への追加指示」です。まず、そこで指定された対象、変更点、構図や画風を、完成した絵に何がどう見えるかという具体的な言葉でプロンプトの冒頭に書いてください。

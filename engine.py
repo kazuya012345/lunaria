@@ -24,7 +24,6 @@ CHAT_MODEL = os.getenv("LUNARIA_CHAT_MODEL", "qwen3vl_4b_fp8_scaled.safetensors"
 WORKFLOW = Path(os.getenv("LUNARIA_WORKFLOW", ROOT / "workflows/minimax-image.json"))
 TIMEOUT = int(os.getenv("LUNARIA_JOB_TIMEOUT", "1800"))
 CHAT_TIMEOUT = 15 * 60
-IMAGE_HISTORY_TURNS = 8
 MAX_TIMEOUT_SECONDS = (2**31 - 1) // 1000  # poll() accepts a signed 32-bit timeout in milliseconds.
 REASONING_DEFAULTS = {
     "abyss_reply_effort": "medium", "abyss_aux_effort": "none",
@@ -38,6 +37,10 @@ class EngineError(Exception):
 
 class EngineTimeout(EngineError):
     pass
+
+
+class EmptyModelResponse(EngineError):
+    """The model completed a request without returning any answer text."""
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -133,7 +136,7 @@ def node(kind, **inputs):
     return {"class_type": kind, "inputs": inputs}
 
 
-def chat_graph(messages, model, max_tokens=320):
+def chat_graph(messages, model, max_length):
     # Preserve model role boundaries while serializing the multi-turn Qwen template.
     def escape(s):
         return s.replace("<|", "＜|").replace("|>", "|＞")
@@ -141,7 +144,7 @@ def chat_graph(messages, model, max_tokens=320):
                      for role, content in messages) + "<|im_start|>assistant\n"
     return {
         "1": node("CLIPLoader", clip_name=model, type="stable_diffusion", device="default"),
-        "2": node("TextGenerateV2", clip=["1", 0], prompt=prompt, max_length=max_tokens,
+        "2": node("TextGenerateV2", clip=["1", 0], prompt=prompt, max_length=max_length,
                   sampling_mode="on", thinking=False, use_default_template=False,
                   **{"sampling_mode.temperature": 0.72, "sampling_mode.top_k": 40,
                      "sampling_mode.top_p": 0.93, "sampling_mode.min_p": 0.02,
@@ -306,41 +309,39 @@ def apply_deepseek_reply_penalty(conf, payload):
         )
 
 
-def generate_text(conf, messages, max_tokens=320, *, reasoning_effort=None, purpose="aux", on_text=None, on_finish=None):
+def generate_text(conf, messages, *, reasoning_effort=None, purpose="aux", on_text=None, on_finish=None):
     provider, base, model = conf["provider"], conf["chat_url"], conf["model"]
-    if max_tokens is not None and max_tokens <= 0:
-        max_tokens = None
     timeout = conf.get("chat_timeout_seconds")
     log = model_log.current.get()
     turns = [{"role": r, "content": c} for r, c in messages]
     stream = on_text is not None
     finish_reason = None
+    message = None
     reader = (lambda response: read_chat_stream(response, provider == "ollama", on_text)) if stream else None
     if provider == "comfy":
-        if max_tokens is None:
-            # TextGenerateV2 requires a positive max_length. Use the connected node's maximum.
-            info = request(base, "/object_info/TextGenerateV2", timeout=timeout or 15)
-            try:
-                max_tokens = info["TextGenerateV2"]["input"]["required"]["max_length"][1]["max"]
-                if type(max_tokens) is not int or max_tokens < 1:
-                    raise ValueError
-            except (KeyError, IndexError, TypeError, ValueError) as exc:
-                raise EngineError("ComfyUI の TextGenerateV2 から max_length の上限を取得できませんでした。") from exc
-        graph = chat_graph(messages, model, max_tokens)
+        # TextGenerateV2 requires a positive max_length. Use the connected node's maximum.
+        info = request(base, "/object_info/TextGenerateV2", timeout=timeout or 15)
+        try:
+            max_length = info["TextGenerateV2"]["input"]["required"]["max_length"][1]["max"]
+            if type(max_length) is not int or max_length < 1:
+                raise ValueError
+        except (KeyError, IndexError, TypeError, ValueError) as exc:
+            raise EngineError("ComfyUI の TextGenerateV2 から max_length の上限を取得できませんでした。") from exc
+        graph = chat_graph(messages, model, max_length)
         if log:
             log.section("送信ワークフロー", graph)
         outputs = run(base, graph, timeout=timeout)
         if log:
             log.section("ComfyUI 会話モデルの出力", outputs)
         result = outputs.get("3", {}).get("text", [])
-        text = result[0] if result else ""
+        if not isinstance(result, list) or not result or not isinstance(result[0], str):
+            raise EngineError("ComfyUI の PreviewAny から会話モデルのテキスト出力を取得できませんでした。")
+        text = result[0]
     elif provider == "ollama":
         payload = {"model": model, "messages": turns, "stream": stream}
-        if max_tokens is not None:
-            payload["options"] = {"num_predict": max_tokens}
         result = request(base, "/api/chat", payload, timeout=timeout or CHAT_TIMEOUT,
                          service="Ollama", reader=reader, transcript=log)
-        text = result.get("message", {}).get("content")
+        message = result.get("message")
         finish_reason = result.get("done_reason")
     else:
         payload = {"messages": turns, "stream": stream}
@@ -350,27 +351,35 @@ def generate_text(conf, messages, max_tokens=320, *, reasoning_effort=None, purp
         if effort != "server":
             payload["reasoning_effort"] = effort
         if provider == "abyss":
-            if max_tokens is not None:
-                payload["max_tokens"] = max_tokens * 2
             if purpose == "profile":
                 # A classified draft is saved by Lunaria. Strata can skip making a KV checkpoint.
                 payload["strata_checkpoint"] = False
             if purpose == "reply":
                 apply_deepseek_reply_penalty(conf, payload)
-        options = dict(timeout=timeout or CHAT_TIMEOUT, key=conf["api_key"], service="会話 API", reader=reader, transcript=log)
-        try:
-            result = request(base, "/chat/completions", payload, **options)
-        except EngineError as exc:
-            # Retry an oversized reservation with the server's default output budget.
-            if ("max_tokens" not in payload or getattr(exc.__cause__, "code", None) != 400
-                    or not re.search(r"max tokens \(\d+\) exceeds the context", str(exc))):
-                raise
-            retry_payload = payload.copy()
-            del retry_payload["max_tokens"]
-            result = request(base, "/chat/completions", retry_payload, **options)
-        choices = result.get("choices") or []
-        text = choices[0].get("message", {}).get("content") if choices else ""
-        finish_reason = choices[0].get("finish_reason") if choices else None
+        result = request(base, "/chat/completions", payload, timeout=timeout or CHAT_TIMEOUT,
+                         key=conf["api_key"], service="会話 API", reader=reader, transcript=log)
+        choices = result.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise EngineError("会話 API の応答から返信候補（choices）を取得できませんでした。")
+        message = choices[0].get("message")
+        finish_reason = choices[0].get("finish_reason")
+    if provider != "comfy":
+        if finish_reason == "content_filter":
+            raise EngineError("会話モデルのコンテンツフィルターで応答が停止しました。")
+        if not isinstance(message, dict):
+            raise EngineError("会話モデルの応答にメッセージがありませんでした。")
+        if message.get("refusal"):
+            raise EngineError("会話モデルが応答を拒否しました。")
+        if message.get("tool_calls") or finish_reason in ("tool_calls", "function_call"):
+            raise EngineError("会話モデルがツール呼び出しを返しました。テキストで応答するモデル設定を確認してください。")
+        text = message.get("content")
+        if isinstance(text, list):
+            if any(isinstance(part, dict) and part.get("type") == "refusal" for part in text):
+                raise EngineError("会話モデルが応答を拒否しました。")
+            text = "".join(part["text"] for part in text if isinstance(part, dict)
+                           and part.get("type") in ("text", "output_text") and isinstance(part.get("text"), str))
+        if text is not None and not isinstance(text, str):
+            raise EngineError("会話モデルの返信本文の形式を読み取れませんでした。")
     if log:
         log.section("応答本文", text)
         if finish_reason is not None:
@@ -381,7 +390,13 @@ def generate_text(conf, messages, max_tokens=320, *, reasoning_effort=None, purp
         raise EngineError("会話モデルの出力上限に達し、返信が途中で終了しました。")
     text = text.strip() if isinstance(text, str) else ""
     if not text:
-        raise EngineError("モデルから返答がありませんでした。モデル設定を確認してください。")
+        if finish_reason == "length":
+            raise EmptyModelResponse("会話モデルが回答本文を返す前に、接続先の出力上限に達しました。")
+        if finish_reason not in (None, "stop"):
+            raise EngineError(f"会話モデルが本文を返さず終了しました（終了理由: {finish_reason}）。")
+        if message and (message.get("reasoning_content") or message.get("thinking") or message.get("reasoning")):
+            raise EmptyModelResponse("会話モデルが思考だけを返し、回答本文は空でした。")
+        raise EmptyModelResponse("会話モデルの応答に回答本文がありませんでした。")
     if on_finish is not None:
         on_finish(finish_reason)
     return text
@@ -414,7 +429,7 @@ def assess_affinity(conf, profile, history, person, score, learned):
               "\n登録済みの行動番号と名前：" + json.dumps(dict(enumerate(names, 1)), ensure_ascii=False) +
               "\nこれまでの会話：\n" + transcript(history))
     try:
-        raw = generate_text(conf, [("system", affinity.JUDGE), ("user", source)], max_tokens=None)
+        raw = generate_text(conf, [("system", affinity.JUDGE), ("user", source)])
         return affinity.evaluate(raw, cfg, score, learned, names)
     except EngineTimeout as exc:
         return {"before": score, "score": score, "actions": {}, "unavailable": True,
@@ -430,8 +445,7 @@ def story_instruction(conf, profile):
     if profile.get("room_system"):
         instruction += "\n\n【このチャットの追加ルール】\n" + profile["room_system"]
     if profile.get("protagonist"):
-        instruction += ("\nユーザーの発言と行動は主人公のものです。会話相手は、主人公について知っている情報を呼び方や反応に反映します。"
-                        "主人公の新しい台詞・選択・内心はユーザーに委ね、返答は会話相手の視点から書いてください。")
+        instruction += "\nユーザーの入力は主人公の発言と行動です。主人公との関係を、呼び方や反応に反映してください。"
     image_help = {"anima": ANIMA_CHAT, "minimax": MINIMAX_CHAT, "moss": MOSS_CHAT}[conf["image_engine"]]
     return instruction + "\n\n" + NARRATION_RULE + "\n\n" + image_help
 
@@ -448,12 +462,12 @@ def reply(conf, profile, history, person, on_text=None, judgment=None):
     instruction = story_instruction(conf, profile)
     instruction += ("\n\n【今回の話者】\n" + character_context(person) +
                     "\nこの人物の立場から一度だけ応答する。"
-                    "ほかの人物やユーザーの台詞を作らない。名前を先頭に付けない。")
+                    "この会話相手と主人公以外の人物の台詞は書かない。")
     if judgment is not None:
         instruction += "\n\n" + affinity.reply_instruction(judgment, person["affinity"])
         if judgment.get("unavailable"):
             instruction += "\n今回の新しい誘いや関係を進める提案への承諾は保留する。"
-    return generate_text(conf, story_turns(instruction, history), max_tokens=None,
+    return generate_text(conf, story_turns(instruction, history),
                          purpose="reply", on_text=on_text)
 
 
@@ -500,7 +514,7 @@ def suggestion_text(item, player_name, speaker_label):
     return None
 
 
-def suggestions(conf, profile, history, target):
+def suggestions(conf, profile, history, target, *, directions=""):
     instruction = conf["suggest_system"] + "\n\n" + SUGGEST_FORMAT
     scene = profile.copy()
     player = scene.pop("protagonist", {}) or {}
@@ -512,13 +526,18 @@ def suggestions(conf, profile, history, target):
               "\n部屋の設定：" + profile.get("room_system", "") +
               "\n\n【これまでの会話】\n" + json.dumps(past, ensure_ascii=False) +
               "\n\n次に発言する人：" + player_name + "（ユーザー）\n宛先：" + target)
+    if directions:
+        instruction += ("\n入力欄の下書きは主人公がこれから取る行動や台詞の希望です。"
+                        "3案すべてにその意図を反映し、状況に合う仕草や言い回しに違いをつけてください。"
+                        "下書きの内容がすでに起きたものとして物語を進めず、主人公の次の手番の候補にしてください。")
+        source += "\n\n【返信候補の方向性（未送信の下書き）】\n" + json.dumps(directions, ensure_ascii=False)
     names = [profile["name"], *(p["name"] for p in profile.get("companions", [])), player_name,
              "主人公", "ユーザー", "会話相手", "アシスタント", "assistant", *NARRATOR_LABELS]
     # Reject script-style speaker headings, while allowing the player to address a character by name.
     speaker_label = re.compile(r"^[^\S\n]*(?:" + "|".join(re.escape(n) for n in names if n) + r")[^\S\n]*[：:「]", re.M)
     turns = [("system", instruction), ("user", source)]
     for _ in range(2):
-        raw = generate_text(conf, turns, max_tokens=None)
+        raw = generate_text(conf, turns)
         try:
             items, _ = json.JSONDecoder().raw_decode(raw[raw.index("["):])
             if not isinstance(items, list):
@@ -583,12 +602,13 @@ def image_graph(prompt, width, height, refs):
         raise EngineError(f"MiniMaxImage ワークフローを読み込めません。{exc}") from exc
 
 
-def image_refs(profile, image_engine="minimax"):
+def image_refs(profile, image_engine="minimax", *, person_id="all"):
     if image_engine == "anima":
         return []
-    refs = [(p["name"], p["reference"]) for p in [profile, *profile.get("companions", [])] if p.get("reference")]
+    people = [("lead", profile), *((p.get("id"), p) for p in profile.get("companions", []))]
+    refs = [(p["name"], p["reference"]) for ident, p in people if person_id in ("all", ident) and p.get("reference")]
     player = profile.get("protagonist", {})
-    if player.get("reference"):
+    if person_id in ("all", "protagonist") and player.get("reference"):
         refs.append(("主人公（" + (player.get("name") or "あなた") + "）", player["reference"]))
     return refs
 
@@ -644,14 +664,23 @@ def render_image(conf, prompt, width, height, filenames, *, has_directions=False
     return request(base, "/view?" + urlencode(query), binary=True, timeout=90), prompt
 
 
-def compose_image_prompt(conf, instruction, source, directions, max_tokens):
-    if not directions:
-        return generate_text(conf, [("system", instruction), ("user", source)], max_tokens)
-    instruction += "\n\n" + IMAGE_DIRECTIONS_RULE
-    source += "\n\nこの画像への追加指示：\n" + directions
+def compose_image_prompt(conf, instruction, source, directions):
+    if directions:
+        instruction += "\n\n" + IMAGE_DIRECTIONS_RULE
+        source += "\n\nこの画像への追加指示：\n" + directions
     turns = [("system", instruction), ("user", source)]
+    retried_empty = False
     for attempt in range(2):
-        raw = generate_text(conf, turns, max(max_tokens, len(directions)))
+        try:
+            raw = generate_text(conf, turns)
+        except EmptyModelResponse:
+            if retried_empty:
+                raise
+            retried_empty = True
+            retry_instruction = turns[0][1] + "\nReturn the finished image prompt in the final answer, using the requested format."
+            raw = generate_text(conf, [("system", retry_instruction), turns[1]])
+        if not directions:
+            return raw
         try:
             # Some models echo their input after their answer. Only the first object's prompt goes to ComfyUI.
             result, _ = json.JSONDecoder().raw_decode(raw[raw.index("{"):])
@@ -697,15 +726,17 @@ def draw_portrait(conf, person, world, directions="", *, moss_refs=()):
     source = character_context(person)
     if world:
         source += "\n舞台の世界観：" + world
-    prompt = compose_image_prompt(conf, instruction, source, directions, 384)
+    prompt = compose_image_prompt(conf, instruction, source, directions)
     filenames = [upload_ref(conf["image_url"], ident, subfolder="") for _, ident in moss_refs]
     image, _ = render_image(conf, prompt, 1024, 1024, filenames, has_directions=bool(directions))
     return image
 
 
-def draw(conf, profile, history, description, size, *, scene=(), directions="", moss_refs=()):
+def draw(conf, profile, history, description, size, *, scene=(), directions="", references=None, moss_refs=()):
     moss = conf["image_engine"] == "moss"
-    refs = moss_refs if moss else image_refs(profile, conf["image_engine"])
+    refs = references
+    if refs is None:
+        refs = moss_refs if moss else image_refs(profile, conf["image_engine"])
     if conf["image_engine"] in ("minimax", "moss") and not refs:
         raise EngineError("キャラクター設定に参照画像を登録してください。")
     manifest = "\n".join(f"<Picture {i}> = {name}" for i, (name, _) in enumerate(refs, 1))
@@ -715,7 +746,7 @@ def draw(conf, profile, history, description, size, *, scene=(), directions="", 
     elif refs:
         source.insert(0, f"参照画像と人物の対応：\n{manifest}")
     if history:
-        source.append("背景として参照する直前までの会話：\n" + transcript(history[-IMAGE_HISTORY_TURNS:]))
+        source.append("場面の状態を読み取るための会話履歴（古い順）：\n" + transcript(history))
     if scene:
         source.append("描きたい場面として選ばれた会話：\n" + transcript(scene))
     if description:
@@ -723,7 +754,7 @@ def draw(conf, profile, history, description, size, *, scene=(), directions="", 
     system_key = {"minimax": "image_system", "anima": "anima_system", "moss": "moss_system"}[conf["image_engine"]]
     instruction = conf[system_key] + "\n\n" + SCENE_RULE
     try:
-        text = compose_image_prompt(conf, instruction, "\n\n".join(source), directions, 512)
+        text = compose_image_prompt(conf, instruction, "\n\n".join(source), directions)
     except EngineError as exc:
         raise EngineError(f"会話モデルで画像プロンプトを作成できませんでした。{exc}") from exc
     prompt = text

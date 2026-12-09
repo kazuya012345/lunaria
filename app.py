@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 from copy import deepcopy
+import hashlib
 import ipaddress
 import json
 import logging
@@ -25,7 +26,7 @@ import parameters
 import model_log
 import affinity
 import profile_import
-from persona import CONTINUE_SCENE, MAX_CHAT_PARTNERS, NARRATION, clean_reply, protagonist_profile, reply_parts
+from persona import CONTINUE_SCENE, MAX_CHAT_PARTNERS, NARRATION, PLAYER_CUE, clean_reply, opening_script, player_segments, protagonist_profile, reply_parts
 import settings
 import storage
 import references
@@ -49,6 +50,7 @@ FIELDS["introduction"] = 6000
 
 PERSONAL = ("name", "role", "basics", "personality", "style", "relationship", "appearance", "greeting")
 SELECTED_SCENE_CAPTION = "選んだ会話の場面"
+FORMER_SPEAKER = "過去の登場人物"
 
 
 def cast(profile):
@@ -56,13 +58,66 @@ def cast(profile):
     return [{"id": "lead", **lead, "affinity": profile.get("affinity")}, *profile.get("companions", [])]
 
 
+def scripted_opening(text, profile):
+    people = cast(profile)
+    parts = opening_script(text, [p["name"] for p in people])
+    ids = {p["name"]: p["id"] for p in people}
+    speakers = {name: {"speaker": name, "speaker_id": ident} for name, ident in ids.items()}
+    speakers[None] = {"narrator": True, "speaker": "ナレーション"}
+    speakers[PLAYER_CUE] = {"protagonist": True, "speaker": profile.get("protagonist", {}).get("name") or "主人公"}
+    return [(body, speakers[name]) for name, body in parts]
+
+
+def greeting_key(text, meta):
+    text = clean_reply(text, meta.get("speaker", "")).strip()
+    if text.startswith("「") and text.endswith("」"):
+        text = text[1:-1].strip()
+    return meta.get("speaker_id"), text
+
+
 def add_opening(db, rid, profile):
-    if profile.get("introduction"):
-        insert_message(db, rid, "assistant", "text", profile["introduction"], meta={"narrator": True})
+    introduction = profile.get("introduction", "")
+    script = scripted_opening(introduction, profile)
+    spoken = {greeting_key(text, meta) for text, meta in script if "speaker_id" in meta}
+    if introduction:
+        for text, meta in script or [(introduction, {"narrator": True})]:
+            insert_message(db, rid, "assistant", "text", text, meta=meta)
     for person in cast(profile):
-        if person["greeting"]:
-            insert_message(db, rid, "assistant", "text", person["greeting"],
-                           meta={"speaker": person["name"], "speaker_id": person["id"]})
+        meta = {"speaker": person["name"], "speaker_id": person["id"]}
+        if person["greeting"] and greeting_key(person["greeting"], meta) not in spoken:
+            insert_message(db, rid, "assistant", "text", person["greeting"], meta=meta)
+
+
+def migrate_opening(db, rid, script):
+    rows = db.messages(rid)
+    original = rows[0]
+    expanded = []
+    spoken = {}
+    for text, meta in script:
+        row = {**original, "id": uuid.uuid4().hex if expanded else original["id"], "content": text, "meta": meta}
+        expanded.append(row)
+        if "speaker_id" in meta:
+            spoken.setdefault(greeting_key(text, meta), row)
+    remaining = []
+    aliases = {}
+    pos = 1
+    while pos < len(rows):
+        row = rows[pos]
+        if row["role"] != "assistant" or row["kind"] != "text" or row["meta"].get("reply_to"):
+            break
+        match = spoken.pop(greeting_key(row["content"], row["meta"]), None)
+        if match is None:
+            remaining.append(row)
+        elif match is expanded[0]:
+            aliases[row["id"]] = match["id"]
+        else:
+            match["id"] = row["id"]
+        pos += 1
+    for row in rows[pos:]:
+        meta = row["meta"]
+        if aliases and "scene_message_ids" in meta:
+            meta["scene_message_ids"] = list(dict.fromkeys(aliases.get(mid, mid) for mid in meta["scene_message_ids"]))
+    rows[:] = expanded + remaining + rows[pos:]
 
 
 class Problem(Exception):
@@ -97,8 +152,20 @@ def setup():
     with database(write=False) as snapshot:
         unfinished = [(rid, m["id"]) for rid, room in snapshot.rooms.items() for m in room["messages"]
                       if m["status"] in ("pending", "streaming")]
-    if unfinished or not _store.path.exists():
+        scripts = {rid: script for rid, room in snapshot.rooms.items() if room["messages"]
+                   and room["messages"][0]["meta"].get("narrator") and not room["messages"][0]["meta"].get("speaker")
+                   and (script := scripted_opening(room["messages"][0]["content"], room["profile"]))}
+    if unfinished or scripts or not _store.path.exists():
         with database() as db:
+            if scripts:
+                for rid, script in scripts.items():
+                    migrate_opening(db, rid, script)
+                # Expanded rows share the old introduction's sequence until all rooms are in order.
+                seq = 0
+                all_rows = (row for room in db.rooms.values() for row in room["messages"])
+                for row in sorted(all_rows, key=lambda m: m["seq"]):
+                    seq = row["seq"] = max(seq + 1, row["seq"])
+                db.last_seq = max(db.last_seq, seq)
             for rid, mid in unfinished:
                 message = db.message(rid, mid)
                 if message["status"] == "pending":
@@ -110,11 +177,15 @@ def setup():
     clean_deleted_images()
 
 
+def new_message(role, kind, content, status, meta, mid=None):
+    return {"id": mid or uuid.uuid4().hex, "role": role, "kind": kind, "content": content, "status": status,
+            "detail": "", "meta": deepcopy(meta or {}), "created": now()}
+
+
 def insert_message(db, room, role, kind, content, status="done", meta=None):
-    mid = uuid.uuid4().hex
-    db.append(room, {"id": mid, "role": role, "kind": kind, "content": content, "status": status,
-                     "detail": "", "meta": deepcopy(meta or {}), "created": now()})
-    return mid
+    message = new_message(role, kind, content, status, meta)
+    db.append(room, message)
+    return message["id"]
 
 
 def checked_room_name(value):
@@ -322,6 +393,9 @@ def update_room(db, rid, body):
 
 def get_settings(db):
     stored = db.preferences.copy()
+    # Saving connection settings also persisted the old default that forbade player dialogue.
+    if "system" in stored and hashlib.sha256(stored["system"].encode()).hexdigest() == settings.OLD_STORY_PROMPT_HASH:
+        del stored["system"]
     stored.setdefault("anima_lora_enabled", bool(stored.get("anima_lora")))
     return {**settings.defaults(), **stored}
 
@@ -345,13 +419,17 @@ def entries(db, rid, starting_at=None):
                 if legacy_names is None:
                     profile = db.rooms[rid]["profile"]
                     legacy_names = {person["id"]: person["name"] for person in cast(profile)}
-                speaker = legacy_names.get(message["meta"].get("speaker_id", "lead"), "")
-                if speaker:
-                    message["meta"]["speaker"] = speaker
+                speaker = legacy_names.get(message["meta"].get("speaker_id") or "lead", FORMER_SPEAKER)
+                message["meta"]["speaker"] = speaker
             message["content"] = clean_reply(message["content"], speaker, partial=partial)
-            parts = reply_parts(message["content"], partial=partial)
-            if len(parts) > 1:
-                message["parts"] = parts
+            tagged = (PLAYER_CUE if message["meta"].get("protagonist") else "") + message["content"]
+            sections = player_segments(tagged, partial=partial)
+            if sections is not None:
+                message["segments"] = sections
+            else:
+                parts = reply_parts(message["content"], partial=partial)
+                if len(parts) > 1:
+                    message["parts"] = parts
         elif message["kind"] == "text" and "*" in message["content"]:
             message["parts"] = NARRATION.split(message["content"])
         messages.append(message)
@@ -359,8 +437,7 @@ def entries(db, rid, starting_at=None):
 
 
 def require_pending(db, rid, mid):
-    message = db.message(rid, mid)
-    if not message or message["status"] != "pending":
+    if not db.pending(rid, mid):
         raise generation.Cancelled("この生成は終了しています。")
 
 
@@ -477,7 +554,14 @@ class ReplyWriter:
                 raise engine.EngineError("会話モデルの返信に本文がありません。もう一度お試しください。")
         self.pending_text = text if status == "streaming" else ""
         current = time.monotonic()
-        if status == "streaming" and self.reply_id and current - self.last_write < 0.12:
+        if status == "streaming":
+            if self.reply_id and current - self.last_write < 0.12:
+                return
+            message = new_message("assistant", "text", text, status, self.meta, self.reply_id)
+            if not _store.checkpoint_reply(self.rid, message):
+                raise generation.Cancelled("この生成は終了しています。")
+            self.reply_id = message["id"]
+            self.last_write = current
             return
         with database() as db:
             require_pending(db, self.rid, self.meta["reply_to"])
@@ -546,7 +630,7 @@ def write_turn(rid, mid, conf, profile, history, speakers, selection):
         raise
 
 
-def process(rid, mid, conf, profile, history, kind, content, size, speakers, selection, scene, directions, moss_refs=()):
+def process(rid, mid, conf, profile, history, kind, content, size, speakers, selection, scene, directions, image_refs=()):
     log = None
     operation = "image" if kind == "request" else "chat"
     try:
@@ -559,12 +643,11 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
             else:
                 description = "" if scene and content == SELECTED_SCENE_CAPTION else content
                 image, prompt = engine.draw(conf, profile, history, description, size, scene=scene, directions=directions,
-                                            moss_refs=moss_refs)
+                                            references=image_refs)
                 if not image.startswith(b"\x89PNG\r\n\x1a\n"):
                     raise engine.EngineError("画像が PNG 形式ではありません。SaveImage ノードを確認してください。")
                 image_meta = {"url": "/images/" + mid + ".png", "reply_to": mid, "prompt": prompt,
-                              "image_engine": conf["image_engine"], "references": moss_refs if conf["image_engine"] == "moss"
-                              else engine.image_refs(profile, conf["image_engine"])}
+                              "image_engine": conf["image_engine"], "references": image_refs}
                 if conf["image_engine"] == "anima" and conf["anima_lora_enabled"]:
                     image_meta.update(lora=conf["anima_lora"], lora_strength=conf["anima_strength"])
             with database() as db:
@@ -604,20 +687,45 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
                 anchor.update(status="failed", detail=detail)
 
 
+def addressed_story_input(message, target, profile):
+    if not target or target == "auto" or (not profile.get("companions") and target in ("lead", "all")):
+        return message
+    if target == "all":
+        recipient = "全員"
+    else:
+        recipient = next((f"{p['name']}（人物番号{i}）" for i, p in enumerate(cast(profile), 1)
+                          if p["id"] == target), "当時の登場人物（現在の話者候補外）")
+    return f"【宛先】{recipient}\n{message}"
+
+
 def named_turn(row, profile, *, for_story=False):
     message = row["content"]
+    if for_story and row["role"] == "user":
+        return "user", addressed_story_input(message, row["meta"].get("target"), profile)
     if row["role"] == "assistant":
         meta = row["meta"]
         opening = meta.get("narrator")
         ident = meta.get("speaker_id")
-        speaker = "物語の導入" if opening else meta.get("speaker")
+        speaker = meta.get("speaker") or ("物語の導入" if opening else "")
         if not speaker:
-            speaker = next((p["name"] for p in cast(profile) if p["id"] == ident), profile["name"])
+            speaker = next((p["name"] for p in cast(profile) if p["id"] == (ident or "lead")), FORMER_SPEAKER)
         message = clean_reply(message, speaker)
+        player = profile.get("protagonist", {}).get("name")
+        player_label = player + "（主人公）" if player else "主人公"
+        if meta.get("protagonist"):
+            return "assistant", (PLAYER_CUE if for_story else player_label + "：") + message
         if message and not for_story:
-            message = speaker + "：" + message
-        elif message and not opening and (profile.get("companions") or profile.get("parameters")):
-            # Match the group reply protocol; display headings never enter story text.
+            sections = player_segments(message)
+            if sections is None:
+                message = speaker + "：" + message
+            else:
+                labels = {"speaker": speaker, "narrator": "ナレーション", "protagonist": player_label}
+                message = "\n".join(labels[s["kind"]] + "：" + s["text"] for s in sections)
+        elif message and opening and meta.get("speaker") and "*" not in message:
+            message = "*" + message + "*"
+        elif message and not opening and (profile.get("companions") or profile.get("parameters")
+                                         or ident not in (None, "", "lead")):
+            # A former companion keeps their own attribution even if only the lead remains.
             number = next((i for i, p in enumerate(cast(profile), 1)
                            if (ident and p["id"] == ident) or (not ident and p["name"] == speaker)), None)
             entry = {"speaker": number} if number else {"former_speaker": speaker}
@@ -625,27 +733,32 @@ def named_turn(row, profile, *, for_story=False):
     return row["role"], message
 
 
-def recent_history(db, rid, profile, before=None, *, for_story=False, limit=None):
-    # A failed group turn may already have finished, visible replies to this user message.
+def recent_history(db, rid, profile, before=None, *, for_story=False):
+    # A visible reply can precede completion of its parent group turn.
     turns = []
-    next_reply_to = None
+    answered_users = set()
     for row in reversed(db.messages(rid)):
+        if before is not None and row["seq"] >= before:
+            continue
+        answered = row["id"] in answered_users
+        answered_users.discard(row["id"])
+        if row["kind"] != "text":
+            continue
         done = row["status"] == "done"
-        answered = row["role"] == "user" and row["status"] == "failed" and row["id"] == next_reply_to
-        if row["kind"] == "text" and (before is None or row["seq"] < before) and (done or answered):
+        if done and row["role"] == "assistant" and row["meta"].get("reply_to"):
+            answered_users.add(row["meta"]["reply_to"])
+        if done or answered:
             turn = named_turn(row, profile, for_story=for_story)
             if turn[1].strip():
                 turns.append(turn)
-                if limit is not None and len(turns) >= limit:
-                    break
-        if done and row["kind"] not in ("request", "image"):
-            next_reply_to = row["meta"].get("reply_to")
     return turns[::-1]
 
 
 def resolve_moss_refs(db, sources, characters=(), *, required=True):
     folder = DATA / "refs"
-    names = {ident: name for name, ident in characters}
+    names = {}
+    for name, ident in characters:
+        names.setdefault(ident, name)
     if sources is None:
         sources = list(names)[:1]
     if not isinstance(sources, list) or len(sources) > 4 or (required and not sources):
@@ -680,6 +793,66 @@ def resolve_moss_refs(db, sources, characters=(), *, required=True):
     return [[name, ident] for ident, name in resolved.items()]
 
 
+def scene_reference_person(rows, people):
+    candidates = set()
+    for row in rows:
+        meta = row["meta"]
+        if row["role"] == "user":
+            ident = meta.get("target")
+        elif meta.get("protagonist"):
+            ident = "protagonist"
+        elif meta.get("narrator"):
+            continue
+        else:
+            ident = meta.get("speaker_id")
+            if not ident:
+                name = meta.get("speaker")
+                matches = [p["id"] for p in people if p["name"] == name]
+                if len(matches) == 1:
+                    ident = matches[0]
+                elif not name and len(people) == 1:
+                    ident = "lead"
+        if ident and ident not in ("auto", "all"):
+            candidates.add(ident)
+    if len(candidates) == 1:
+        return candidates.pop()
+    return "all" if candidates else None
+
+
+def scene_references(db, profile, rows, body, image_engine):
+    if "moss_references" in body and image_engine != "moss":
+        raise Problem(409, "画像モデルが変更されました。画像生成画面を開き直してください。")
+    if image_engine == "anima":
+        return []
+    people = cast(profile)
+    names = {p["id"]: p["name"] for p in people}
+    names["protagonist"] = profile.get("protagonist", {}).get("name") or "主人公"
+    if "reference_person_id" in body:
+        person = body["reference_person_id"]
+        if not isinstance(person, str) or (person != "all" and person not in names):
+            raise Problem(400, "このチャットに登録された参照人物を選んでください。")
+    else:
+        person = scene_reference_person(rows, people)
+        if person in (None, "all") and body.get("target") in names:
+            person = body["target"]
+        elif person is None:
+            person = "lead" if len(people) == 1 else "all"
+    refs = engine.image_refs(profile, person_id=person)
+    if image_engine == "moss" and body.get("moss_references") is not None:
+        # Shared image hashes take the selected character's name. Other explicit sources
+        # keep their own names even when they differ from the participant in the scene.
+        return resolve_moss_refs(db, body["moss_references"], [*refs, *engine.image_refs(profile)])
+    if not refs and person != "all":
+        name = names.get(person, FORMER_SPEAKER)
+        remedy = "参照元の画像を選んでください。" if image_engine == "moss" else "参照人物を選び直すか、人物設定に画像を登録してください。"
+        raise Problem(400, f"「{name}」の参照画像がありません。" + remedy)
+    if image_engine == "moss":
+        return resolve_moss_refs(db, None, refs)
+    if not refs:
+        raise Problem(400, "画像を生成する前に、人物設定に参照画像を登録してください。")
+    return refs
+
+
 def enqueue(rid, body):
     with database() as db:
         profile = room_record(db, rid)["profile"]
@@ -698,12 +871,16 @@ def enqueue(rid, body):
                 raise Problem(409, "失敗したリクエストを選んでください。")
             mid, kind, content = last["id"], last["kind"], last["content"]
             meta = last["meta"]
-            if "moss_references" in meta:
+            if "image_engine" in meta:
+                conf["image_engine"] = meta["image_engine"]
+            elif "moss_references" in meta:
                 conf["image_engine"] = "moss"
             scene_ids = meta.get("scene_message_ids", [])
             size = meta.get("size", "square")
             target = meta.get("target", "all")
             if target not in ("auto", "all") and target not in [p["id"] for p in cast(profile)]:
+                if kind in ("text", "continue"):
+                    raise Problem(409, "前回指定した返答相手がこのチャットから外れています。宛先を選び直して送信してください。")
                 target = "auto"
             before = last["seq"]
             completed = [m for m in messages if m["seq"] > before and m["status"] == "done"
@@ -732,14 +909,10 @@ def enqueue(rid, body):
                 raise Problem(400, "画像サイズを選んでください。")
             if target not in ["auto", "all", *(p["id"] for p in cast(profile))]:
                 raise Problem(400, "返答するキャラクターを選んでください。")
-            if kind == "request" and conf["image_engine"] == "minimax" and not engine.image_refs(profile):
-                raise Problem(400, "画像を生成する前に、人物設定に参照画像を登録してください。")
+            if kind != "request" and "reference_person_id" in body:
+                raise Problem(400, "参照人物は画像生成で指定してください。")
             meta = {"size": size, "target": target}
             if kind == "request":
-                if conf["image_engine"] == "moss":
-                    meta["moss_references"] = resolve_moss_refs(db, body.get("moss_references"), engine.image_refs(profile))
-                elif "moss_references" in body:
-                    raise Problem(409, "画像モデルが変更されました。画像生成画面を開き直してください。")
                 directions = image_directions(body)
                 if directions:
                     meta["directions"] = directions
@@ -747,28 +920,35 @@ def enqueue(rid, body):
                 meta["scene_message_ids"] = scene_ids
             mid = insert_message(db, rid, "user", kind, content, "pending", meta)
             meta = db.message(rid, mid)["meta"]
-        if retry and kind == "request" and conf["image_engine"] == "moss" and "moss_references" not in meta:
-            meta["moss_references"] = resolve_moss_refs(db, None, engine.image_refs(profile))
         scene = []
+        rows = []
         saved_scene = meta.get("_image_context")
         if scene_ids and not saved_scene:
             rows = [m for m in messages if m["kind"] == "text" and m["status"] == "done" and m["id"] in scene_ids]
             if len(rows) != len(scene_ids):
                 raise Problem(400, "選んだ会話が見つかりません。場面を選び直してください。")
             scene = [named_turn(row, profile) for row in rows]
-            before = rows[0]["seq"]
+            # Include intervening turns and the final selected message in the chronological record.
+            before = rows[-1]["seq"] + 1
             excerpt = " ".join(scene[-1][1].split())
             meta["scene_excerpt"] = excerpt[:80] + ("…" if len(excerpt) > 80 else "")
+        image_refs = []
+        if kind == "request":
+            image_engine = conf["image_engine"]
+            key = "moss_references" if image_engine == "moss" else "references"
+            if key not in meta:
+                meta[key] = scene_references(db, profile, rows, {} if retry else body, image_engine)
+            image_refs = meta[key]
+            meta["image_engine"] = image_engine
         for_story = kind in ("text", "continue")
         if saved_scene:
             history, scene = saved_scene["history"], saved_scene["scene"]
         else:
-            history = recent_history(db, rid, profile, before, for_story=for_story,
-                                     limit=engine.IMAGE_HISTORY_TURNS if kind == "request" else None)
+            history = recent_history(db, rid, profile, before, for_story=for_story)
             if kind == "request":
                 meta["_image_context"] = {"history": history, "scene": scene}
         if for_story:
-            history.append(("user", CONTINUE_SCENE if kind == "continue" else content))
+            history.append(("user", addressed_story_input(CONTINUE_SCENE if kind == "continue" else content, target, profile)))
             history.extend(named_turn(row, profile, for_story=True) for row in completed)
         finished_ids = {row["meta"]["speaker_id"] for row in completed}
         planned = meta.get("group_speakers")
@@ -781,7 +961,7 @@ def enqueue(rid, body):
             selection = "resume"
         db.rooms[rid]["updated"] = now()
     args = (rid, mid, conf, profile, history, kind, content, size, speakers, selection, scene,
-            meta.get("directions", ""), meta.get("moss_references", []))
+            meta.get("directions", ""), image_refs)
     threading.Thread(target=process, args=args, daemon=True).start()
     return {"id": mid}
 
@@ -1003,6 +1183,9 @@ class Handler(BaseHTTPRequestHandler):
                 delete_room(rid)
                 return self.send(200, {"id": rid})
             if self.command == "POST" and suffix == "/suggestions":
+                directions = body.get("directions", "")
+                if not isinstance(directions, str) or len(directions.strip()) > 4000:
+                    raise Problem(400, "返信候補の方向性は4000文字以内で入力してください。")
                 with database(write=False) as db:
                     profile = room_record(db, rid)["profile"]
                     conf = get_settings(db)
@@ -1011,9 +1194,10 @@ class Handler(BaseHTTPRequestHandler):
                 target = body.get("target", "auto")
                 if target not in ("auto", "all") and target not in names:
                     raise Problem(400, "宛先を選んでください。")
+                addressee = names.get(target, "会話の流れで選ぶ" if target == "auto" else "全員")
                 with model_log.operation(DATA, "suggestions", conf, room=rid) as log:
                     try:
-                        ideas = engine.suggestions(conf, profile, history, names.get(target, "会話の流れで選ぶ" if target == "auto" else "全員"))
+                        ideas = engine.suggestions(conf, profile, history, addressee, directions=directions.strip())
                     except engine.EngineError as exc:
                         raise Problem(502, str(exc) + (log.hint if log else "")) from exc
                 return self.send(200, {"suggestions": ideas})

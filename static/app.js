@@ -18,7 +18,7 @@ const paths = {
 };
 const icon = name => '<svg class="ico" aria-hidden="true" viewBox="0 0 24 24"><path d="' + paths[name] + '"/></svg>';
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
-const state = { ideasVersion: 0, ideas: [], ideasLoading: false, rooms: [], room: null, selected: '', notePerson: 'lead', page: 'chat', timer: 0, selecting: 0, sending: false, items: [], drafts: {}, backend: 'Abyss' };
+const state = { ideasVersion: 0, ideas: [], ideasLoading: false, rooms: [], room: null, selected: '', notePerson: 'lead', page: 'chat', timer: 0, selecting: 0, sending: false, items: [], drafts: {}, targets: {}, backend: 'Abyss' };
 const providers = { abyss: 'Abyss', comfy: 'ComfyUI', ollama: 'Ollama', compatible: 'OpenAI 互換 API' };
 const modal = $('modal');
 const timeFmt = new Intl.DateTimeFormat('ja-JP', { hour: '2-digit', minute: '2-digit' });
@@ -141,6 +141,7 @@ function confirmDeleteRoom(rid) {
         else
             listRooms();
         delete state.drafts[rid];
+        delete state.targets[rid];
         if (galleryOpen)
             await showGallery();
     });
@@ -152,10 +153,12 @@ async function refreshRoomSelection(version) {
     state.rooms = rooms;
     const previous = state.selected;
     await selectRoom(rooms.find(r => r.id === previous)?.id || rooms[0]?.id || '');
-    if (!rooms.some(r => r.id === previous))
+    if (!rooms.some(r => r.id === previous)) {
         delete state.drafts[previous];
+        delete state.targets[previous];
+    }
 }
-async function selectRoom(rid) {
+async function selectRoom(rid, scrollToLatest = true) {
     clearIdeas();
     const ver = ++state.selecting;
     if (state.selected)
@@ -164,18 +167,18 @@ async function selectRoom(rid) {
     if (rid !== state.selected) {
         state.notePerson = 'lead';
         $('speaker').replaceChildren();
+        messageList.replaceChildren();
+        document.title = 'Lunaria · キャラクターチャット';
     }
     state.selected = rid;
     state.room = null;
+    $('message').value = state.drafts[rid] || '';
     $('profileCard').replaceChildren();
     navigate('chat');
     listRooms();
     updateComposer();
     if (!rid) {
         localStorage.removeItem('lunaria-room');
-        $('message').value = '';
-        $('messageList').replaceChildren();
-        document.title = 'Lunaria · キャラクターチャット';
         return;
     }
     let r;
@@ -190,18 +193,19 @@ async function selectRoom(rid) {
         return;
     state.room = r;
     localStorage.setItem('lunaria-room', rid);
-    $('message').value = state.drafts[rid] || '';
     renderRoom();
-    renderMessages(true);
+    renderMessages(scrollToLatest);
     schedule();
 }
 function renderRoom() {
     const r = state.room, p = r.profile;
-    const members = cast(p), prev = $('speaker').value;
+    const members = cast(p), target = state.targets[r.id];
     $('speakerWrap').hidden = members.length < 2;
     $('speaker').innerHTML = '<option value="auto">自動</option><option value="all">全員</option>' + members.map(c => '<option value="' + c.id + '">' + esc(c.name) + '</option>').join('');
-    if (prev === 'all' || members.some(c => c.id === prev))
-        $('speaker').value = prev;
+    if (target === 'all' || members.some(c => c.id === target))
+        $('speaker').value = target;
+    else
+        delete state.targets[r.id];
     renderNotebook();
     document.title = roomTitle(r) + ' · Lunaria';
 }
@@ -277,25 +281,34 @@ function messageText(message) {
     return message.parts.map((part, i) => i % 2 ? '<em class="narration">' + esc(part) + '</em>' : esc(part)).join('');
 }
 function replySegments(message) {
+    if (message.segments) return message.segments;
     const sections = [];
     for (const [i, part] of (message.parts || [message.content]).entries()) {
         if (!part.trim()) continue;
-        const narrator = i % 2 === 1;
-        if (sections.at(-1)?.narrator === narrator)
+        const kind = i % 2 === 1 ? 'narrator' : message.meta.protagonist ? 'protagonist' : 'speaker';
+        if (sections.at(-1)?.kind === kind)
             sections.at(-1).text += '\n\n' + part.trim();
         else
-            sections.push({ narrator, text: part.trim() });
+            sections.push({ kind, text: part.trim() });
     }
     return sections;
 }
+function sectionSpeaker(room, message, kind) {
+    if (kind === 'narrator') return 'ナレーション';
+    if (kind === 'protagonist') {
+        const name = message.meta.protagonist ? message.meta.speaker : room.profile.protagonist?.name;
+        return name && name !== '主人公' ? name + '（主人公）' : '主人公';
+    }
+    return message.meta.speaker || cast(room.profile).find(p => p.id === (message.meta.speaker_id || 'lead'))?.name || '過去の登場人物';
+}
 function replySections(room, message) {
     const id = message.meta.speaker_id || 'lead';
-    const who = { ...cast(room.profile).find(p => p.id === id), id, name: message.meta.speaker || room.profile.name };
-    return replySegments(message).map(({ narrator, text }, i) => '<div class="msg ' + (narrator ? 'narrator' : 'assistant') + '">' +
-        (narrator ? '' : avatar(room, who)) + '<div class="msg-body"><div class="msg-meta"><strong>' +
-        (narrator ? 'ナレーション' : esc(who.name)) + '</strong>' +
+    const who = { ...cast(room.profile).find(p => p.id === id), id, name: sectionSpeaker(room, message, 'speaker') };
+    return replySegments(message).map(({ kind, text }, i) => '<div class="msg ' + ({narrator:'narrator', protagonist:'user', speaker:'assistant'}[kind]) + '">' +
+        (kind === 'speaker' ? avatar(room, who) : '') + '<div class="msg-body"><div class="msg-meta"><strong>' +
+        esc(sectionSpeaker(room, message, kind)) + '</strong>' +
         (i === 0 ? '<time>' + timeFmt.format(new Date(message.created)) + '</time>' : '') +
-        '</div><div class="bubble' + (narrator ? ' narration' : '') + '">' + esc(text) + '</div></div></div>').join('');
+        '</div><div class="bubble' + (kind === 'narrator' ? ' narration' : '') + '">' + esc(text) + '</div></div></div>').join('');
 }
 function replyParameters(meta, expanded) {
     const rows = [...Object.values(meta.parameters || {}), ...(meta.unchanged_parameters || [])];
@@ -338,29 +351,51 @@ const timelineResize = new ResizeObserver(() => syncTimelinePosition());
 timelineResize.observe(timeline);
 timelineResize.observe(messageList);
 
+function sceneImageLayout(messages) {
+    const textPositions = new Map(), sources = new Map(), children = new Map();
+    for (const [index, m] of messages.entries()) {
+        let parent, scene;
+        if (m.kind === 'text') {
+            textPositions.set(m.id, index);
+        } else if (m.kind === 'request') {
+            let last = -1;
+            for (const id of m.meta.scene_message_ids || [])
+                last = Math.max(last, textPositions.get(id) ?? -1);
+            if (last >= 0) parent = scene = messages[last].id;
+        } else if (m.kind === 'image') {
+            parent = m.meta.reply_to;
+            scene = sources.get(parent);
+        }
+        if (!scene) continue;
+        sources.set(m.id, scene);
+        if (!children.has(parent)) children.set(parent, []);
+        children.get(parent).push(m);
+    }
+    const rows = [];
+    for (const m of messages) {
+        if (sources.has(m.id)) continue;
+        rows.push(m);
+        for (const request of children.get(m.id) || [])
+            rows.push(request, ...(children.get(request.id) || []));
+    }
+    return { rows, sources };
+}
+
 function renderMessages(forceBottom = false, start = 0) {
     const r = state.room;
-    const preceding = r.messages[start - 1];
-    const anchor = preceding && messageList.querySelector('[data-message="' + preceding.id + '"]');
-    if (!anchor) start = 0;
+    const { rows, sources } = sceneImageLayout(r.messages);
     const latestUser = latestChatTurn();
-    const byId = new Map(r.messages.map(m => [m.id, m]));
     const failed = latestUser?.status === 'failed' ? latestUser : null;
     const retryAt = failed && (r.messages.findLast(m => m.meta.reply_to === failed.id) || failed);
     const expanded = new Set(Array.from(messageList.querySelectorAll('.reply-parameters[open]'),
         panel => panel.closest('[data-message]').dataset.message));
-    let lastDay = anchor ? dayFmt.format(new Date(preceding.created)) : '';
-    const html = r.messages.slice(start).map(m => {
-        const d = new Date(m.created), day = dayFmt.format(d), user = m.role === 'user';
-        let header = '';
-        if (day !== lastDay) {
-            header = '<div class="date-line">' + day + '</div>';
-            lastDay = day;
-        }
+    function messageHtml(m) {
+        const d = new Date(m.created), user = m.role === 'user';
         const drawScene = m.kind === 'text' && m.status === 'done' ? '<button type="button" class="text-link draw-scene" data-image-scene="' +
             esc(m.id) + '">' + icon('image') + 'この場面を画像にする</button>' : '';
         if (m.meta.narrator)
-            return header + '<article class="story-opening" data-message="' + m.id + '"><h3>物語の導入</h3><p>' + messageText(m) + '</p>' + drawScene + '</article>';
+            return '<article class="story-opening" data-message="' + m.id + '"><h3>' + esc(m.meta.speaker || '物語の導入') +
+                '</h3><p>' + messageText(m) + '</p>' + drawScene + '</article>';
         let content = '';
         if (m.status === 'pending') {
             const note = m.meta.retried ? (m.kind === 'request' ? '画像生成を再試行しています…' : '返信を再試行しています…') :
@@ -370,9 +405,8 @@ function renderMessages(forceBottom = false, start = 0) {
         if (m.status === 'failed' && m !== failed)
             content += '<p class="msg-note error">' + esc(m.detail) + '</p>';
         if (m.kind === 'image' || m.kind === 'request') {
-            const request = user ? m : byId.get(m.meta.reply_to);
-            const source = request?.meta.scene_message_ids?.find(id => byId.has(id));
-            if (m.kind === 'request' && m.meta.scene_excerpt)
+            const source = sources.get(m.id);
+            if (m.kind === 'request' && !source && m.meta.scene_excerpt)
                 content += '<p class="msg-note">' + esc(m.meta.scene_excerpt) + '</p>';
             if (source)
                 content += '<button type="button" class="text-link" data-jump-scene="' + esc(source) + '">元の発言へ</button> ';
@@ -393,22 +427,52 @@ function renderMessages(forceBottom = false, start = 0) {
                 esc(failed.id) + '">返信を再試行</button>';
         content += drawScene;
         if (m.kind === 'continue')
-            return header + '<div data-message="' + m.id + '"' + (content ? '' : ' hidden') + '>' + content + '</div>';
+            return '<div data-message="' + m.id + '"' + (content ? '' : ' hidden') + '>' + content + '</div>';
         if (!user && m.kind === 'text') {
             if (m.status === 'done') content += replyParameters(m.meta, expanded.has(m.id));
-            return header + '<article data-message="' + m.id + '" class="reply-turn"><div data-reply-text>' +
+            return '<article data-message="' + m.id + '" class="reply-turn"><div data-reply-text>' +
                 replySections(r, m) + '</div>' + (content ? '<div class="reply-notes">' + content + '</div>' : '') + '</article>';
         }
         const body = m.kind === 'image' ? '<button class="message-image" data-show="' + m.id + '" aria-label="生成画像を拡大"><img alt="' + esc(m.content) + '" src="' + esc(m.meta.url) + '"></button>' :
             '<div class="bubble">' + (m.kind === 'request' ? '画像生成 · ' : '') + messageText(m) + '</div>';
-        return header + '<article data-message="' + m.id + '" class="msg ' + (user ? 'user' : 'assistant') + '">' + (user ? '' : avatar(r)) + '<div class="msg-body"><div class="msg-meta"><strong>' + esc(user ? (r.profile.protagonist?.name || 'あなた') : 'ComfyUI') + '</strong><time>' + timeFmt.format(d) + '</time></div>' + body + content + '</div></article>';
-    }).join('');
-    if (anchor) {
-        while (anchor.nextSibling) anchor.nextSibling.remove();
-        messageList.insertAdjacentHTML('beforeend', html);
-    } else {
-        messageList.innerHTML = html || '<p class="empty">最初のひとことを送るか、「続きを描く」で物語を始めましょう。</p>';
+        return '<article data-message="' + m.id + '" class="msg ' + (user ? 'user' : 'assistant') + '">' + (user ? '' : avatar(r)) + '<div class="msg-body"><div class="msg-meta"><strong>' + esc(user ? (r.profile.protagonist?.name || 'あなた') : 'ComfyUI') + '</strong><time>' + timeFmt.format(d) + '</time></div>' + body + content + '</div></article>';
     }
+
+    // Progress arrives in storage order. Reuse unaffected DOM nodes even when a new image belongs far above the tail.
+    const changed = start ? new Set(r.messages.slice(start).map(m => m.id)) : null;
+    const existing = changed && new Map(Array.from(messageList.children, el => [el.dataset.message || 'day-' + el.dataset.dayFor, el]));
+    let html = '', previous = null, lastDay = '';
+    function place(key, markup) {
+        if (!existing) {
+            html += markup();
+            return;
+        }
+        let el = existing.get(key);
+        existing.delete(key);
+        if (!el || changed.has(key)) {
+            const template = document.createElement('template');
+            template.innerHTML = markup();
+            const replacement = template.content.firstElementChild;
+            if (el) el.replaceWith(replacement);
+            el = replacement;
+        }
+        const next = previous ? previous.nextElementSibling : messageList.firstElementChild;
+        if (el !== next) messageList.insertBefore(el, next);
+        previous = el;
+    }
+    for (const m of rows) {
+        if (!sources.has(m.id)) {
+            const day = dayFmt.format(new Date(m.created));
+            if (day !== lastDay) {
+                place('day-' + m.id, () => '<div class="date-line" data-day-for="' + esc(m.id) + '">' + day + '</div>');
+                lastDay = day;
+            }
+        }
+        place(m.id, () => messageHtml(m));
+    }
+    if (existing) existing.forEach(el => el.remove());
+    else messageList.innerHTML = html;
+    if (!rows.length) messageList.innerHTML = '<p class="empty">最初のひとことを送るか、「続きを描く」で物語を始めましょう。</p>';
     updateComposer();
     syncTimelinePosition(forceBottom);
 }
@@ -470,18 +534,24 @@ async function postMessage(body) {
         return;
     if (!isImage) clearIdeas();
     const rid = state.selected, ver = state.selecting;
+    let submittedDraft = body.kind === 'text' ? $('message').value : null;
+    const onDraftInput = () => { if (state.selected === rid) submittedDraft = null; };
+    if (submittedDraft !== null) $('message').addEventListener('input', onDraftInput);
     state.sending = true;
     updateComposer();
     warn();
     try {
         await api('/api/rooms/' + rid + '/messages', 'POST', body);
-        if (body.kind === 'text') {
-            if (ver === state.selecting)
+        if (submittedDraft !== null) {
+            if (state.selected === rid && $('message').value === submittedDraft)
                 $('message').value = '';
-            state.drafts[rid] = '';
+            if (state.drafts[rid] === submittedDraft)
+                delete state.drafts[rid];
         }
-        if (ver !== state.selecting)
+        if (state.selected !== rid)
             return;
+        if (ver !== state.selecting)
+            return await selectRoom(rid);
         const room = await api('/api/rooms/' + rid);
         if (ver !== state.selecting)
             return;
@@ -491,6 +561,7 @@ async function postMessage(body) {
         schedule();
     }
     finally {
+        $('message').removeEventListener('input', onDraftInput);
         state.sending = false;
         updateComposer();
     }
@@ -517,7 +588,7 @@ async function rewindTurn(cancelling, turn = latestChatTurn()) {
     } finally {
         try {
             if (version === state.selecting)
-                await selectRoom(rid);
+                await selectRoom(rid, turn.kind !== 'request');
         } finally {
             state.sending = false;
             updateComposer();
@@ -576,7 +647,7 @@ function mossReferencePicker(host, characters, required) {
     const slots = host.querySelector('.moss-slots'), add = host.querySelector('button');
     const historyButton = host.querySelector('.moss-history'), status = host.querySelector('[role="status"]');
     const remote = new Map(), imports = new Map();
-    let gallery = [], imageUrl;
+    let gallery = [], imageUrl, manuallyChosen = false;
     function galleryOptions(group) {
         group.replaceChildren(...gallery.map(item => new Option(item.name + ' · ' + item.caption, item.url)));
     }
@@ -619,6 +690,7 @@ function mossReferencePicker(host, characters, required) {
         remoteOptions(outputs);
         select.value = first && characters.length ? 'character-0' : '';
         const character = () => select.value.startsWith('character-') ? characters[Number(select.value.slice(10))] : null;
+        row.character = character;
         let uploadedFile;
         function update() {
             const person = character();
@@ -641,15 +713,21 @@ function mossReferencePicker(host, characters, required) {
                 reader.readAsDataURL(chosen);
             }
         }
-        select.onchange = update;
-        file.onchange = () => { uploadedFile = file.files[0]; update(); };
+        select.onchange = () => { manuallyChosen = true; update(); };
+        file.onchange = () => { manuallyChosen = true; uploadedFile = file.files[0]; update(); };
         row.onpaste = e => {
             const item = [...e.clipboardData.items].find(entry => entry.type.startsWith('image/'));
             if (!item) return;
             e.preventDefault();
+            manuallyChosen = true;
             uploadedFile = item.getAsFile(); file.value = ''; select.value = 'file'; update();
         };
-        row.querySelector('button').onclick = () => { row.remove(); add.disabled = false; if (!slots.children.length) addSlot(false); };
+        row.querySelector('button').onclick = () => { manuallyChosen = true; row.remove(); add.disabled = false; if (!slots.children.length) addSlot(false); };
+        row.selectDefault = (index, missingName) => {
+            select.options[0].textContent = missingName ? missingName + 'の参照画像は未登録です' : '画像を選択';
+            select.value = index >= 0 ? 'character-' + index : '';
+            update();
+        };
         row.readSource = async () => {
             const person = character();
             if (person) return person.file ? storeReferenceFile(person.file, true) : person.reference;
@@ -661,16 +739,22 @@ function mossReferencePicker(host, characters, required) {
         slots.append(row); update();
         add.disabled = slots.children.length >= 4;
     }
-    add.onclick = () => addSlot(false);
+    add.onclick = () => { manuallyChosen = true; addSlot(false); };
     addSlot(true);
     api('/api/gallery').then(items => {
         gallery = [...new Map(items.map(item => [item.url, item])).values()];
         slots.querySelectorAll('[data-gallery-images]').forEach(galleryOptions);
     }).catch(error => { host.querySelector('[role="status"]').textContent = 'ギャラリーの取得に失敗しました。' + error.message; });
-    return async () => {
-        const sources = (await Promise.all([...slots.children].map(row => row.readSource()))).filter(Boolean);
-        if (required && !sources.length) throw new Error('参照元に画像を1枚以上選んでください。');
-        return sources;
+    return {
+        get personId() { return slots.firstElementChild.character()?.id || ''; },
+        setDefault(index, missingName = '') {
+            if (!manuallyChosen) slots.firstElementChild.selectDefault(index, missingName);
+        },
+        async read() {
+            const sources = (await Promise.all([...slots.children].map(row => row.readSource()))).filter(Boolean);
+            if (required && !sources.length) throw new Error('参照元に画像を1枚以上選んでください。');
+            return sources;
+        }
     };
 }
 function refBox(key, ident, prefix = '') {
@@ -745,9 +829,9 @@ function wireReferences(form, savedWorld = '') {
         status.textContent = '人物設定から参照画像を生成しています…';
         try {
             const world = form.elements.namedItem('world')?.value ?? savedWorld;
-            const readSources = await mossPickers.get(el);
+            const picker = await mossPickers.get(el);
             const params = { person, world, directions };
-            if (readSources) params.moss_references = await readSources();
+            if (picker) params.moss_references = await picker.read();
             const file = await api('/api/references/generate', 'POST', params, 'image');
             if (!modal.open || !el.isConnected) return;
             showOptions(el, false);
@@ -966,21 +1050,22 @@ function newChatForm(mode, seed = '', method = 'generate') {
 function characterForm(mode, draft = null, source = '', method = 'classify') {
     if (!state.room && mode !== 'new')
         return;
-    const editing = mode !== 'new', first = mode === 'first', r = state.room, p = draft || (editing ? r.profile : {});
+    const editing = mode === 'edit', first = mode === 'first', r = state.room;
+    const p = draft || (editing || first ? r.profile : {});
     const rid = r?.id;
     const short = (key, label, ph, required = false) => field(key, label, p[key], { limit: 80, placeholder: ph, required });
     const long = (key, label, ph, rows = 2) => field(key, label, p[key], { rows, placeholder: ph });
-    const greeting = mode === 'new' || !r.messages.some(m => m.role === 'user');
+    const greeting = !editing || !r.messages.some(m => m.role === 'user');
     const playerFields = Object.entries(protagonistLabels).map(([key, label]) => {
         const short = key === 'name' || key === 'role';
         return field('protagonist_' + key, label, p.protagonist?.[key], { limit: short ? 80 : 2000, rows: short ? 0 : 2 });
     }).join('');
-    showModal(draft ? (method === 'generate' ? 'AIが作った設定を確認' : '分類した設定を確認') : first ? '最初のキャラクター設定' : editing ? 'キャラクター設定' : '新しいチャット', (draft ? '<details><summary>元の入力を確認</summary><p class="details-body import-source">' + esc(source || 'おまかせ') + '</p></details><button type="button" id="reviseSeed" class="text-link">元の入力から作り直す</button>' : first ? '<div class="onboard-art"><strong>誰と、どこで話す？</strong><p>見本を書き換えて、あなたの物語を始めましょう。</p></div>' : '') +
+    showModal(draft ? (method === 'generate' ? 'AIが作った設定を確認' : '分類した設定を確認') : first ? '最初のキャラクター設定' : editing ? 'キャラクター設定' : '新しいチャット', (draft ? '<details><summary>元の入力を確認</summary><p class="details-body import-source">' + esc(source || 'おまかせ') + '</p></details><button type="button" id="reviseSeed" class="text-link">元の入力から作り直す</button>' : first ? '<div class="onboard-art"><strong>誰と、どこで話す？</strong><p>見本をもとに、新しいチャットを作れます。</p></div>' : '') +
         (draft ? '<p class="modal-intro">会話相手 ' + cast(p).length + '人 · ' + cast(p).map(c => esc(c.name || '名前未入力') +
             '（初期好感度 ' + esc(c.affinity?.initial ?? 50) + '）').join('、') +
             (p.rule_warnings?.length ? '<br>' + p.rule_warnings.map(esc).join('、') + 'の好感度ルールには読み込めない項目がありました。「好感度と行動条件」で確認・編集できます。' : '') +
             (p.other_characters?.length ? '<br>今回の参加者から外した候補：' + p.other_characters.map(esc).join('、') : '') + '</p>' : '') +
-        '<form id="characterForm">' + (mode !== 'edit' ? field('room_name', '部屋名（任意）', first ? r.room_name : '', { limit: 80, placeholder: '空欄の場合は舞台のタイトルを使用' }) : '') +
+        '<form id="characterForm">' + (!editing ? field('room_name', '部屋名（任意）', '', { limit: 80, placeholder: '空欄の場合は舞台のタイトルを使用' }) : '') +
         '<details data-protagonist' + (draft && Object.keys(p.protagonist || {}).length ? ' open' : '') + '><summary>主人公（あなた）</summary><div class="details-body">' + playerFields + refBox('protagonist', p.protagonist?.reference, 'protagonist_') + '</div></details>' +
         '<h3>会話相手</h3>' +
         '<div class="field-grid">' + short('name', 'キャラクター名（必須）', '例：星乃 澪', true) + short('role', '肩書き', '例：天文台の星図師') + '</div>' +
@@ -992,10 +1077,10 @@ function characterForm(mode, draft = null, source = '', method = 'classify') {
         '<section class="form-section"><h3>舞台</h3><div class="field-grid">' + short('title', '舞台のタイトル', '例：星降る天文台') + field('location', '最初の場所', p.location, { placeholder: '例：天文台の観測テラス' }) + '</div>' +
         long('world', '世界観・時代', '例：星を読むことで、遠い街に手紙を送れる世界。') +
         long('scenario', 'シチュエーション', '物語が始まる時の状況や、誰が誰に話しかけるか。') +
-        (greeting ? field('introduction', '導入文', p.introduction, { rows: 5, limit: 6000, hint: 'チャットの冒頭に、各人物の最初の台詞より先に表示されます。' }) : '') + '</section>' +
+        (greeting ? field('introduction', '導入文', p.introduction, { rows: 5, limit: 6000, hint: '人物名を1行に書き、続く段落に台詞を書くと、その人物の発言になります。空行を挟んで地の文に戻れます。' }) : '') + '</section>' +
         '<details><summary>外見・固定メモ・個別プロンプト' + (greeting ? '・最初の台詞' : '') + '</summary><div class="details-body">' + long('appearance', '外見（画像生成にも使用）', '髪、服装、持ち物など') +
         long('memory', '固定メモ', '会話が長くなっても覚えていてほしい出来事や約束') + long('room_system', 'このチャット専用のシステム指示', '例：雨音の変化で時間の経過を描く。') + (greeting ? long('greeting', '最初の台詞', '空欄なら、あなたから話しかけます。') : '') + '</div></details>' +
-        actions(editing && !first ? '変更を保存' : 'この設定で始める') + '</form>');
+        actions(editing ? '変更を保存' : 'この設定で始める') + '</form>');
     const extra = $('companions'), saveReference = wireReferences($('characterForm'));
     if (draft) $('reviseSeed').onclick = () => newChatForm(mode, source, method);
     const readParameters = parameterEditor(p.parameters || []);
@@ -1064,17 +1149,29 @@ function latestExchange(messages) {
     }
     return turns;
 }
+function sceneReferencePerson(message, castMembers) {
+    const meta = message.meta;
+    if (message.role === 'user')
+        return meta.target && !['auto', 'all'].includes(meta.target) ? meta.target : '';
+    if (meta.protagonist) return 'protagonist';
+    if (meta.narrator) return '';
+    if (meta.speaker_id) return meta.speaker_id;
+    const matches = meta.speaker ? castMembers.filter(p => p.name === meta.speaker) : castMembers;
+    return matches.length === 1 ? matches[0].id : '';
+}
 async function imageForm(sceneId = '') {
     if (!state.room)
         return;
-    const rid = state.selected, version = state.selecting;
+    const rid = state.selected, version = state.selecting, composerTarget = $('speaker').value;
     const conf = await api('/api/settings');
     if (version !== state.selecting || !state.room) return;
     const anima = conf.image_engine === 'anima';
     const moss = conf.image_engine === 'moss';
-    const refs = anima ? [] : cast(state.room.profile).filter(c => c.reference);
+    const members = cast(state.room.profile);
+    const recipient = members.some(p => p.id === composerTarget) ? composerTarget : '';
     const player = state.room.profile.protagonist;
-    if (!anima && player?.reference) refs.push({ name: '主人公（' + (player.name || 'あなた') + '）', reference: player.reference });
+    const people = [...members, { ...player, id: 'protagonist', name: '主人公（' + (player?.name || 'あなた') + '）' }];
+    const refs = anima ? [] : people.filter(p => p.reference);
     if (!anima && !moss && !refs.length) {
         showModal('参照画像を登録', '<p class="modal-intro">描きたい人物の設定を開き、参照画像をアップロードするか「設定から生成」で作成してください。</p><button class="primary" id="registerRef">キャラクター設定を開く</button>');
         $('registerRef').onclick = () => characterForm('edit');
@@ -1084,50 +1181,70 @@ async function imageForm(sceneId = '') {
     const recent = latestExchange(state.room.messages);
     if (sceneId && !turns.some(m => m.id === sceneId))
         throw Error('選んだ発言が見つかりません。場面を選び直してください。');
-    const speaker = m => m.meta.narrator ? '物語の導入' : m.role === 'user' ? (state.room.profile.protagonist?.name || 'あなた') : m.meta.speaker || state.room.profile.name;
+    const speaker = m => m.meta.narrator ? (m.meta.speaker || '物語の導入') : m.role === 'user' ? (state.room.profile.protagonist?.name || 'あなた') : m.meta.speaker || state.room.profile.name;
     const options = [...turns].reverse().map(m => {
-        const line = Array.from((m.parts?.join('') || m.content).trim().replace(/\s+/g, ' '));
+        const line = Array.from((m.segments?.map(s => s.text).join(' ') ?? m.parts?.join('') ?? m.content).trim().replace(/\s+/g, ' '));
         const excerpt = line.slice(0, 28).join('') + (line.length > 28 ? '…' : '');
         const names = m.role === 'assistant' && !m.meta.narrator
-            ? [...new Set(replySegments(m).map(s => s.narrator ? 'ナレーション' : speaker(m)))].join('・') : speaker(m);
+            ? [...new Set(replySegments(m).map(s => sectionSpeaker(state.room, m, s.kind)))].join('・') : speaker(m);
         return '<option value="' + esc(m.id) + '">' + esc(names + ' · ' + excerpt) + '</option>';
     }).join('');
     const picker = turns.length ? '<label class="field"><span>描きたい場面</span><select id="sceneSource">' +
         (recent.length ? '<option value="recent">直前の会話を使う</option>' : '') +
         '<option value="manual">場面を自分で指定する</option><optgroup label="会話履歴（新しい順）">' + options +
-        '</optgroup></select></label><div id="scenePreview" class="scene-preview"></div>' : '';
-    const manifest = '<div class="ref-manifest">' + refs.map((c, i) => '<div><img alt="" src="/refs/' + esc(c.reference) + '.png"><span>&lt;Picture ' + (i + 1) + '&gt; · ' + esc(c.name) + '</span></div>').join('') + '</div>';
+        '</optgroup></select><small id="sceneContextHint"></small></label>' : '';
+    const minimaxPicker = '<label class="field"><span>参照する人物</span><select id="minimaxReferencePerson">' +
+        '<option value="">場面と宛先に合わせる</option><option value="all">全員の登録画像</option>' +
+        refs.map(p => '<option value="' + esc(p.id) + '">' + esc(p.name) + '</option>').join('') + '</select></label>' +
+        '<div id="minimaxManifest" class="ref-manifest" aria-live="polite"></div>';
     const imageInfo = anima ? 'Anima · ' + (conf.anima_lora_enabled ? 'LoRA ' + esc(conf.anima_lora) + '（強度 ' + esc(conf.anima_strength) + '）' : 'LoRA なし') :
-        moss ? 'SnapRef Moss' : 'MiniMax H3 Image · 参照画像 ' + refs.length + '枚';
-    showModal('場面を画像にする', '<p class="modal-intro">' + imageInfo + '</p>' + (anima || moss ? '' : manifest) + '<form id="imageForm">' +
-        (moss ? '<div id="mossSources"></div>' : '') + picker +
+        moss ? 'SnapRef Moss' : 'MiniMax H3 Image';
+    showModal('場面を画像にする', '<p class="modal-intro">' + imageInfo + '</p><form id="imageForm">' + picker +
+        (moss ? '<div id="mossSources"></div>' : anima ? '' : minimaxPicker) +
         field('content', '場面の説明', '', { rows: 3, limit: 4000, placeholder: '例：天文台で望遠鏡をのぞいている澪。' }) +
         imageDirectionsField() +
         '<fieldset class="size-picks"><legend class="size-label">画像の比率</legend><div class="radio-row">' + [['square', '正方形'], ['wide', '横長'], ['tall', '縦長']].map(([v, t], i) => '<label><input type="radio" name="size" value="' + v + '" ' + (!i ? 'checked' : '') + '><span>' + t + '</span></label>').join('') + '</div></fieldset>' +
         actions('画像を生成') + '</form>');
     const source = $('sceneSource');
-    const readMossRefs = moss ? mossReferencePicker($('mossSources'), refs.map(c => ({
-        name: c.name, reference: c.reference, url: '/refs/' + c.reference + '.png'
+    const minimaxPerson = $('minimaxReferencePerson');
+    const mossPicker = moss ? mossReferencePicker($('mossSources'), refs.map(c => ({
+        id: c.id, name: c.name, reference: c.reference, url: '/refs/' + c.reference + '.png'
     })), true) : null;
     function chosenTurns() {
         return source?.value === 'recent' ? recent : turns.filter(m => m.id === source?.value);
     }
+    function referencePerson() {
+        if (minimaxPerson?.value) return minimaxPerson.value;
+        const selected = chosenTurns();
+        if (source?.value === 'recent' && recipient) return recipient;
+        const ids = new Set(selected.map(m => sceneReferencePerson(m, members)).filter(Boolean));
+        if (ids.size === 1) return [...ids][0];
+        if (recipient) return recipient;
+        return !ids.size && members.length === 1 ? members[0].id : '';
+    }
     function updateScene() {
-        const selected = chosenTurns(), manual = !selected.length, input = $('f-content');
+        const manual = !source || source.value === 'manual', input = $('f-content');
         input.required = manual;
         input.disabled = !manual;
         input.labels[0].hidden = !manual;
-        if (source) {
-            const preview = $('scenePreview');
-            preview.hidden = manual;
-            preview.innerHTML = selected.map(m => {
-                if (m.role === 'assistant' && !m.meta.narrator)
-                    return replySegments(m).map(s => '<p><strong>' + esc(s.narrator ? 'ナレーション' : speaker(m)) +
-                        '</strong>' + esc(s.text) + '</p>').join('');
-                return '<p><strong>' + esc(speaker(m)) + '</strong>' + messageText(m) + '</p>';
-            }).join('');
+        if (source)
+            $('sceneContextHint').textContent = manual ? '依頼時点までの会話から、場面の説明にない情景を補います。' :
+                'この場面までの会話を遡って、その時点の服装・持ち物・場所を読み取ります。';
+        if (anima) return;
+        const id = referencePerson(), person = people.find(p => p.id === id);
+        const focused = id && id !== 'all', name = person?.name || '選んだ人物';
+        if (mossPicker) {
+            const index = focused ? refs.findIndex(p => p.id === id) : (refs.length ? 0 : -1);
+            mossPicker.setDefault(index, focused && index < 0 ? name : '');
+        } else {
+            const chosen = focused ? refs.filter(p => p.id === id) : refs;
+            $('minimaxManifest').innerHTML = chosen.length ? chosen.map((p, i) =>
+                '<div><img alt="" src="/refs/' + esc(p.reference) + '.png"><span>&lt;Picture ' + (i + 1) + '&gt; · ' + esc(p.name) + '</span></div>').join('') :
+                '<small>' + esc(name) + 'の参照画像は未登録です。人物設定で登録するか、参照する人物を選んでください。</small>';
+            $('imageForm').querySelector('[type="submit"]').disabled = !chosen.length;
         }
     }
+    if (minimaxPerson) minimaxPerson.onchange = updateScene;
     if (source) {
         if (sceneId) source.value = sceneId;
         source.onchange = updateScene;
@@ -1136,7 +1253,11 @@ async function imageForm(sceneId = '') {
     onForm('imageForm', async (form, fd) => {
         const body = { kind: 'request', content: fd.get('content') || '', size: fd.get('size'),
             directions: form.querySelector('.image-directions').value.trim(), scene_message_ids: chosenTurns().map(m => m.id) };
-        if (readMossRefs) body.moss_references = await readMossRefs();
+        if (!anima) {
+            const personId = mossPicker?.personId || referencePerson();
+            if (personId && (personId === 'all' || people.some(p => p.id === personId))) body.reference_person_id = personId;
+            if (mossPicker) body.moss_references = await mossPicker.read();
+        }
         if (!form.isConnected || !modal.open || rid !== state.selected) return;
         await postMessage(body);
         modal.close();
@@ -1175,7 +1296,10 @@ async function getIdeas() {
     panel.innerHTML = head + '<p>会話に合わせて3つの候補を考えています…</p>';
     updateComposer();
     try {
-        const result = await api('/api/rooms/' + state.selected + '/suggestions', 'POST', { target: $('speaker').value || 'auto' });
+        const request = { target: $('speaker').value || 'auto' };
+        const directions = $('message').value.trim();
+        if (directions) request.directions = directions;
+        const result = await api('/api/rooms/' + state.selected + '/suggestions', 'POST', request);
         if (id !== state.ideasVersion)
             return;
         state.ideas = result.suggestions;
@@ -1202,7 +1326,11 @@ $('ideasButton').onclick = () => { if (!$('ideasPanel').hidden) {
 }
 else
     getIdeas(); };
-$('speaker').onchange = () => { clearIdeas(); updateComposer(); };
+$('speaker').onchange = () => {
+    state.targets[state.selected] = $('speaker').value;
+    clearIdeas();
+    updateComposer();
+};
 async function promptForm() {
     const conf = await api('/api/settings');
     const sections = [['system', 'キャラチャット', '人物設定・場所・話者は送信時に自動で加わります。'],
@@ -1516,7 +1644,8 @@ async function boot() {
     state.rooms = await api('/api/rooms');
     const saved = localStorage.getItem('lunaria-room');
     await selectRoom(state.rooms.find(r => r.id === saved)?.id || state.rooms[0]?.id || '');
-    if (state.room && !localStorage.getItem('lunaria-welcome') && !state.room.messages.some(m => m.role === 'user'))
+    if (state.rooms.length === 1 && state.room?.art === 'observatory' && !state.room.fork_number &&
+            !localStorage.getItem('lunaria-welcome') && !state.room.messages.some(m => m.role === 'user'))
         newChatForm('first');
 }
 boot().catch(err => warn(err.message));

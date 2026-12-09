@@ -5,7 +5,7 @@ import re
 import engine
 import affinity
 import parameters
-from persona import MAX_CHAT_PARTNERS, protagonist_profile
+from persona import MAX_CHAT_PARTNERS, NARRATOR_LABELS, PLAYER_RULE, STORY_LENGTH_RULE, opening_labels, protagonist_profile
 
 
 MAX_SOURCE_CHARS = 64000
@@ -20,7 +20,7 @@ INSTRUCTIONS = """あなたは日本語のキャラクター設定資料を整�
 name は名前、role は肩書き・所属、basics は年齢・学年・身長などのプロフィール。personality は性格、style は話し方、relationship はユーザーとの関係、appearance は体格・髪・目・衣装・小物。数値・固有名詞・色を残し、人物を取り違えずに振り分けます。greeting は独立した「最初の台詞」が明記された場合だけ原文を転記します。
 affinity.initial はその人物のユーザーへの初期好感度（0〜100の整数）。明示値を優先し、なければその人の関係と性格から個別に見積もり、材料がなければ50。affinity.rules には明記された行動名と最低好感度の対応だけを入れます。
 location は施設やその中での位置、world は時期・世界観・情景、scenario は開始時の状況や誰から誰に働きかけるか、memory はその他の固定事項。title は資料にタイトルがある場合だけ。名前・肩書き・タイトルは各80文字まで。他の設定項目は各2000文字までです。
-introduction は会話の最初に一度だけ表示する物語本文。具体的な導入があれば段落、視点、台詞、*地の文* を含めて原文をそのまま転記します。空欄や「導入文章を記載」のような記入例なら、舞台・関係・シチュエーションに沿う短い日本語の導入を1〜2段落書きます。ユーザーが応じられるところで止め、導入の台詞を greeting に重複させません。導入以外の欄で資料にない事実を創作せず、不明な欄は空文字にします。"""
+introduction は会話の最初に一度だけ表示する物語本文。具体的な導入があれば段落、視点、台詞、*地の文* を含めて原文をそのまま転記します。空欄や「導入文章を記載」のような記入例なら、舞台・関係・シチュエーションに沿う日本語の導入を書きます。ユーザーが応じられるところで止め、導入の台詞を greeting に重複させません。導入以外の欄で資料にない事実を創作せず、不明な欄は空文字にします。"""
 
 ROOM_FIELDS = ("title", "location", "world", "scenario", "memory", "introduction")
 
@@ -28,7 +28,7 @@ GENERATE = """あなたは対話小説の企画者です。短いアイデアを
 入力された名前・立場・人数・関係・時代・雰囲気・禁止事項や、未設定にしてほしい項目を尊重し、足りない要素を矛盾なく創作します。入力がない場合はジャンルと舞台から自由に一案を考えます。質問や候補の列挙はせず、一つの設定を完成させます。
 主人公にはその場にいる理由を、会話相手には名前、性格、声の特徴、主人公との関係、今話したいことを持たせます。会話相手の名前や人数が指定されていれば入力に合わせ、すべておまかせなら場面に必要な1〜3人にします。
 title は舞台のタイトル、location は場所、world は時代と世界観、scenario は二人以上が出会い会話が始まる具体的な状況です。
-introduction に日本語で短い導入を1〜2段落書きます。地の文は * で囲み、主人公が自分で返答や行動を選べるところで止めます。greeting と導入で台詞を重ねません。
+introduction に日本語で導入を書きます。地の文は * で囲み、主人公が自分で返答や行動を選べるところで止めます。greeting と導入で台詞を重ねません。
 affinity.initial は各会話相手の初期好感度（整数0〜100）です。任意パラメータの指定があれば parameters に {"name":"緊張","meaning":"人前で身構える程度","initial":50} の形式で含めます。"""
 
 
@@ -38,9 +38,10 @@ def needs_opening(text):
                                      r"(?:記載|記入|入力|書く)(?:してください)?", label) is not None
 
 
-def written_opening(source):
+def written_opening(source, names=()):
     """Preserve the original prose of a labelled introduction, including line breaks."""
     lines = source.splitlines()
+    speakers = {*opening_labels(names), *NARRATOR_LABELS}
     for i, line in enumerate(lines):
         heading = re.fullmatch(r"\s*(?:#{1,6}\s*)?(?:\*\*)?【?(?:導入(?:文章|文)?|プロローグ)】?(?:\*\*)?"
                                r"[ \t]*(?:[：:](?:\*\*)?[ \t]*(.*))?", line)
@@ -48,10 +49,10 @@ def written_opening(source):
             continue
         body = [heading[1] or ""]
         for line in lines[i + 1:]:
-            label = line.strip().strip("*【】 \t").rstrip("：:")
-            if re.fullmatch(r"\s*(?:#{1,6}\s+.+|\*\*[^*]+\*\*|【[^】]+】)\s*", line) or label in {
+            label = line.strip().lstrip("#").strip().rstrip("：:").strip("*【】 \t")
+            if label not in speakers and (re.fullmatch(r"\s*(?:#{1,6}\s+.+|\*\*[^*]+\*\*|【[^】]+】)\s*", line) or label in {
                 "基本プロフィール", "人物設定", "主人公", "主人公設定", "性格", "外見", "舞台設定", "世界観", "シチュエーション", "最初の台詞", "固定メモ"
-            }:
+            }):
                 break
             body.append(line)
         text = "\n".join(body).strip()
@@ -104,13 +105,14 @@ def classify(conf, source, personal_fields, limits, *, mode="classify"):
     instruction = GENERATE if generating else INSTRUCTIONS
     if opening:
         instruction += "\n導入の本文はアプリ側で原文を転記します。introduction は空文字にしてください。"
+    else:
+        instruction += ("\n導入を新しく書く場合の introduction 欄の書式：\n" + STORY_LENGTH_RULE + "\n" + PLAYER_RULE +
+                        "\n会話相手の台詞は人物名を独立した行に書き、その次の段落に置きます。台詞のあとの地の文は空行で区切ります。")
     turns = [("system", instruction), ("user", source if source.strip() else "設定をすべておまかせで一案作ってください。")]
     fallback = None
-    # Long rosters need room for the per-person fields as well as the shared scene.
-    max_tokens = min(16384, max(4096, len(source)))
     for attempt in range(2):
         try:
-            raw = engine.generate_text(conf, turns, max_tokens=max_tokens, purpose="profile")
+            raw = engine.generate_text(conf, turns, purpose="profile")
         except engine.EngineError:
             if fallback is not None:
                 return fallback
@@ -135,8 +137,9 @@ def classify(conf, source, personal_fields, limits, *, mode="classify"):
             for i, member in enumerate(members):
                 member["affinity"] = draft_affinity(people[i], i, rule_issues)
                 member["affinity"]["mode"] = "auto"
-            if opening:
-                result["introduction"] = opening
+            original = written_opening(source, [member["name"] for member in members])
+            if original:
+                result["introduction"] = original
             room = draft_fields(result, ROOM_FIELDS, limits, "設定")
             room["protagonist"] = protagonist_profile(result.get("protagonist", {}))
             room["parameters"] = parameters.definitions(result.get("parameters", []))
@@ -165,8 +168,6 @@ def classify(conf, source, personal_fields, limits, *, mode="classify"):
                     return fallback
                 label = "生成した設定" if generating else "分類結果"
                 raise engine.EngineError(f"{label}を読み取れませんでした。{detail}") from exc
-            if isinstance(exc, json.JSONDecodeError):
-                max_tokens = min(16384, max_tokens * 2)
             if len(raw) <= 16000:
                 turns.append(("assistant", raw))
             turns.append(("user", f"前の設定に修正が必要です。{detail}\n元の入力と正しい項目を保ち、修正後の設定全体を有効なJSONで返してください。"))

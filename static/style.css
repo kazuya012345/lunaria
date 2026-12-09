@@ -562,32 +562,6 @@ details.reply-parameters {
   overflow-wrap:anywhere;
 }
 
-.scene-preview {
-  max-height:12rem;
-  overflow:auto;
-  margin:-4px 0 15px;
-  padding:10px 14px;
-  border-left:3px solid #cbbada;
-  background:#f6f3f8;
-}
-
-.scene-preview p {
-  white-space:pre-wrap;
-  overflow-wrap:anywhere;
-  line-height:1.7;
-  font-size:.88rem;
-  margin:0;
-}
-
-.scene-preview p + p {
-  margin-top:8px;
-}
-
-.scene-preview strong {
-  display:block;
-  font-size:.78rem;
-}
-
 .user .msg-meta {
   justify-content:flex-end;
 }

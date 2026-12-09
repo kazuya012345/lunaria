@@ -6,15 +6,21 @@ import affinity
 import engine
 import model_log
 import parameters
-from persona import NARRATOR_LABELS, clean_reply, without_speaker_label
+from persona import NARRATOR_LABELS, PLAYER_CUE, clean_reply, reply_parts, without_speaker_label
 
 
 END_REPLY = "[/reply]"
+END_TURN = "[/turn]"
 NAME_LABEL = re.compile(r"^([^：:「」『』*\[\]`\r\n]{1,80})[：:]")
+# Unquoted prose may begin like a name. Wait for a boundary before publishing that prefix.
+POSSIBLE_NAME = re.compile(r"[^：:「」『』【】*\[\]`。！？!?、，,\r\n]{1,80}")
+WRAPPED_LABEL = re.compile(r"^(?:【([^【】\n]{1,80})】|\*\*([^*\n]{1,80})\*\*)[ \t　]*(?:[：:][ \t　]*|(?=[「『]|$))")
+CLOSED_SPEECH = re.compile(r"(?:「[^「」\r\n]+」|『[^『』\r\n]+』)")
 FORMAT = """【複数人での一回の応答】
 全員の設定と直前の発言を読み、一つの場面として発言順を決めてください。同じ話者は一度までです。各本文はその話者の視点から書き、前の人の台詞や地の文を繰り返さずに場面を続けます。
 今回の出力は一人だけが返事をする場合も、必ず [ から始めます。話者は先頭のJSONで指定し、JSONの後には小説本文と区切りだけを書きます。
-最初の1行に、実際に返事をする順のJSON配列を書きます。各要素の speaker は人物番号（整数）です。好感度が有効な話者には delta、reason、actions も記入します。続く行に、その順で一人分ずつ本文を書き、各本文の直後に独立した行で [/reply] と書きます。最後の人にも必要です。本文は何段落でも構いません。名前の見出し、コードフェンス、解説は付けません。
+物語の最初に主人公が話す場合も、まず会話相手だけのJSONを出し、次の行に 【主人公】「台詞」 と書いてから相手の反応に続けます。主人公には話者番号・好感度判定・専用の [/reply] はありません。
+最初の1行に、実際に返事をする順のJSON配列を書きます。各要素の speaker は人物番号（整数）です。好感度が有効な話者には delta、reason、actions も記入します。続く行に、その順で一人分ずつ本文を書き、各本文の直後に独立した行で [/reply] と書きます。最後の人にも必要です。先頭のJSONと [/reply] は本文の行数に含めません。名前の見出し、コードフェンス、解説は付けません。
 """
 
 
@@ -30,48 +36,142 @@ class GroupStream:
         self.lines = []
         self.plan_lines = []
         self.plan_fenced = False
+        self.leading = []
+        self.player_plan = None
         self.finish_reason = None
         self.named = False
-        self.solo_name = cast[0]["name"] if len(cast) == 1 else None
+        self.single_partner = len(writers) == 1
         self.speaker_numbers = {}
-        for number, person in enumerate(cast, 1):
-            name = person["name"]
+        self.cast_names = [person["name"] for person in cast]
+        for number, name in enumerate(self.cast_names, 1):
             self.speaker_numbers[name] = None if name in self.speaker_numbers else number
+        player = cast[0].get("protagonist", {}).get("name")
+        self.player_names = {"主人公", "ユーザー", "user", "player", "protagonist"}
+        if player:
+            self.player_names.update((player, player + "（主人公）"))
+        self.player_names.difference_update(self.speaker_numbers, NARRATOR_LABELS)
 
     def record_finish(self, reason):
         self.finish_reason = reason
 
+    def speaker_number(self, item):
+        value = item.get("speaker") if isinstance(item, dict) else None
+        if type(value) is int:
+            return value
+        if isinstance(value, str):
+            value = value.strip()
+            if value in self.player_names or value == PLAYER_CUE:
+                return 0
+            if re.fullmatch(r"[0-9０-９]{1,2}", value):
+                return int(value)
+            return self.speaker_numbers.get(value)
+        return None
+
+    def player_line(self, line):
+        clean = line.strip()
+        if clean.startswith(PLAYER_CUE):
+            return PLAYER_CUE + clean[len(PLAYER_CUE):].lstrip(" \t　：:")
+        label = NAME_LABEL.match(clean)
+        if label and label[1].strip() in self.player_names:
+            return PLAYER_CUE + clean[label.end():].strip()
+        return None
+
+    def normalize_heading(self, line, *, partial=False):
+        clean = line.strip()
+        if not clean.startswith(("【", "**")) or clean.startswith(PLAYER_CUE):
+            return line
+        match = WRAPPED_LABEL.match(clean)
+        if match:
+            return (match[1] or match[2]) + "：" + clean[match.end():]
+        closing = "】" if clean.startswith("【") else "**"
+        if partial and closing not in clean[len(closing):]:
+            return ""
+        return line
+
+    def body_heading(self, text):
+        label = NAME_LABEL.match(text)
+        if not label:
+            return None
+        name = label[1].strip()
+        if name in self.speaker_numbers:
+            return label
+        # An unquoted time such as 12:30 can occur at the start of a line.
+        rest = text[label.end():]
+        if name[-1:].isdigit() and (not rest or rest[0].isdigit()):
+            return None
+        return label if POSSIBLE_NAME.fullmatch(name) else None
+
+    def check_nested_heading(self, body):
+        if self.body_heading(self.normalize_heading(body)):
+            raise engine.EngineError("同じ行に複数の話者名があります。返信を再試行してください。")
+
     def read_plan(self, plan, *, named=False):
-        try:
-            if not isinstance(plan, list) or not 1 <= len(plan) <= len(self.writers):
-                raise ValueError
-            order = []
-            for item in plan:
-                number = item["speaker"]
-                if type(number) is not int or number not in self.writers or number in order:
-                    raise ValueError
-                writer = self.writers[number]
-                if writer.tracks_affinity and named:
-                    writer.judgment = {"before": writer.score, "score": writer.score, "actions": {},
-                                       "unavailable": True, "reason": "返信に好感度と行動の判定がなかったため据え置き"}
-                elif writer.tracks_affinity:
+        if not isinstance(plan, list) or not plan:
+            raise engine.EngineError("話者一覧に返事をする会話相手がいません。")
+        order = [self.speaker_number(item) for item in plan]
+        for number in order:
+            if number not in self.writers:
+                allowed = "、".join(writer.person["name"] for writer in self.writers.values())
+                if number is not None and 1 <= number <= len(self.cast_names):
+                    raise engine.EngineError(f"今回返信できるのは「{allowed}」です。モデルが宛先外の「{self.cast_names[number - 1]}」を"
+                                             "話者に指定しました。返信を再試行してください。")
+                raise engine.EngineError(f"モデルの話者一覧に人物を特定できない指定があります。今回返信できるのは「{allowed}」です。"
+                                         "返信を再試行してください。")
+        if len(set(order)) != len(order):
+            raise engine.EngineError("話者一覧に同じ会話相手が複数回含まれています。")
+        if self.selection != "auto" and set(order) != set(self.writers):
+            raise engine.EngineError("話者一覧に指定した会話相手がそろっていません。")
+        if self.selection == "resume" and order != list(self.writers):
+            raise engine.EngineError("話者一覧の順番が再試行する返信の順番と一致しません。")
+        for item, number in zip(plan, order):
+            writer = self.writers[number]
+            if writer.tracks_affinity:
+                try:
                     writer.judgment = affinity.evaluate(item, writer.cfg, writer.score, writer.learned, writer.registered)
-                if writer.parameters:
-                    writer.parameter_changes = parameters.evaluate(writer.parameters, writer.values, item.get("parameters"))
-                order.append(number)
-            if self.selection != "auto" and set(order) != set(self.writers):
-                raise ValueError
-            if self.selection == "resume" and order != list(self.writers):
-                raise ValueError
-        except (ValueError, TypeError, KeyError) as exc:
-            raise engine.EngineError("会話モデルの話者一覧または好感度判定を読み取れませんでした。") from exc
+                except ValueError as exc:
+                    reason = "返信に好感度と行動の判定がなかったため据え置き" if named else f"{exc} 今回の好感度は据え置きます。"
+                    writer.judgment = {"before": writer.score, "score": writer.score, "actions": {},
+                                       "unavailable": True, "reason": reason}
+            if writer.parameters:
+                writer.parameter_changes = parameters.evaluate(writer.parameters, writer.values, item.get("parameters"))
         self.on_plan([self.writers[number].person["id"] for number in order])
         self.order = order
+
+    def body_line(self, line, *, partial=False):
+        """Check explicit attribution before a planned reply reaches its writer."""
+        clean = line.strip()
+        if partial and (POSSIBLE_NAME.fullmatch(clean) or PLAYER_CUE.startswith(clean)):
+            return ""
+        player = self.player_line(line)
+        label = self.body_heading(clean)
+        if player is not None:
+            body = player.removeprefix(PLAYER_CUE).lstrip()
+        elif label:
+            name = label[1].strip()
+            number = self.order[self.index]
+            if name in NARRATOR_LABELS and name not in self.speaker_numbers:
+                body = clean[label.end():].lstrip()
+            elif self.speaker_numbers.get(name) == number:
+                body = without_speaker_label(clean, name).lstrip()
+            else:
+                expected = self.writers[number].person["name"]
+                raise engine.EngineError(f"「{expected}」の返信に別の話者名「{name}」が含まれています。返信を再試行してください。")
+        else:
+            return line
+        self.check_nested_heading(body)
+        return player if player is not None else line
 
     def line(self, line):
         if self.named:
             return  # Validate all labels together once the provider confirms completion.
+        line = self.normalize_heading(line)
         clean = line.strip()
+        if self.player_plan is not None:
+            if self.plan_fenced and clean == "```":
+                self.plan_fenced = False
+            else:
+                self.lines.append(line)
+            return
         if self.order is None:
             if not clean:
                 return
@@ -79,12 +179,19 @@ class GroupStream:
                 self.plan_fenced = True
                 return
             if not self.plan_lines and not clean.startswith("["):
+                player = self.player_line(line)
+                if player is not None:
+                    self.leading.append(player)
+                    return
+                if self.leading and clean.startswith("*") and clean.endswith("*"):
+                    self.leading.append(clean)
+                    return
                 label = NAME_LABEL.match(clean)
                 if not self.plan_fenced and label and (self.speaker_numbers.get(label[1].strip()) in self.writers
                                                        or label[1].strip() in NARRATOR_LABELS):
                     self.named = True
                     return
-                if self.solo_name and not self.plan_fenced and clean.startswith(("「", "『", "*")):
+                if not self.plan_fenced and (self.leading or self.single_partner and clean.startswith(("「", "『", "*"))):
                     self.named = True
                     return
                 raise engine.EngineError("会話モデルの応答に話者一覧がありません。")
@@ -94,8 +201,15 @@ class GroupStream:
                     plan = json.loads("\n".join(self.plan_lines))
                 except json.JSONDecodeError:
                     return  # A pretty-printed inner actions array can also end a line.
-                self.read_plan(plan)
                 self.plan_lines.clear()
+                if isinstance(plan, list):
+                    plan = [item if isinstance(item, dict) else {"speaker": item} for item in plan]
+                    if any(self.speaker_number(item) == 0 for item in plan):
+                        # Distinguish inline player speech from a separate body once the delimiters are known.
+                        self.player_plan = plan
+                        return
+                self.read_plan(plan)
+                self.lines.extend(self.leading)
         elif self.plan_fenced and clean == "```":
             self.plan_fenced = False
         elif self.index == len(self.order):
@@ -111,7 +225,7 @@ class GroupStream:
         else:
             if clean:
                 self.plan_fenced = False
-            self.lines.append(line.rstrip("\r"))
+            self.lines.append(self.body_line(line.rstrip("\r")))
 
     def feed(self, cumulative):
         if self.named:
@@ -126,48 +240,149 @@ class GroupStream:
             tail = "" if END_REPLY.startswith(self.tail.strip()) else self.tail
             if self.plan_fenced and "```".startswith(tail.strip()):
                 tail = ""
-            text = "\n".join([*self.lines, tail]).strip()
+            tail = self.normalize_heading(tail, partial=True)
+            text = "\n".join([*self.lines, self.body_line(tail, partial=True)]).strip()
             if text:
                 self.writers[self.order[self.index]].publish(text)
 
-    def finish_named(self, answer):
+    def check_player_plan_block(self, block, number, *, folded_partners=0):
+        """Check explicit labels before any writer can commit a reply or a score."""
+        named_speech = quoted_speech = has_player = False
+        for line in block.splitlines():
+            line = line.strip()
+            player = self.player_line(line)
+            if player is not None:
+                self.check_nested_heading(player.removeprefix(PLAYER_CUE).lstrip())
+                has_player = True
+                continue
+            label = NAME_LABEL.match(line)
+            if label:
+                name = label[1].strip()
+                if name in NARRATOR_LABELS and name not in self.speaker_numbers:
+                    self.check_nested_heading(line[label.end():].lstrip())
+                    continue
+                if self.speaker_numbers.get(name) != number:
+                    raise engine.EngineError("話者一覧と本文の話者名が一致しません。")
+                labeled_text = without_speaker_label(line, name).strip()
+                self.check_nested_heading(labeled_text)
+                if labeled_text:
+                    named_speech = True
+            elif CLOSED_SPEECH.fullmatch(line):
+                quoted_speech = True
+        if number and (folded_partners or has_player) and not (named_speech or quoted_speech):
+            raise engine.EngineError("主人公に応じる会話相手の本文がありません。")
+        if has_player and folded_partners > 1 and not named_speech:
+            raise engine.EngineError("主人公と会話相手の本文の区切りを特定できませんでした。")
+
+    def finish_player_plan(self, *, turn_marker):
+        """Bind explicit player blocks to the adjacent partner without creating a user turn."""
         if self.finish_reason == "length":
             raise engine.EngineError("会話モデルの出力上限に達し、返信が途中で終了しました。")
-        if self.finish_reason != "stop":
+        blocks = [block.strip() for block in re.split(r"(?m)^[ \t]*\[/reply\][ \t]*\r?$", "\n".join(self.lines))]
+        if not blocks[-1]:
+            blocks.pop()
+        elif (not turn_marker and self.finish_reason != "stop") or END_REPLY.startswith(blocks[-1].splitlines()[-1].strip()):
+            raise engine.EngineError("主人公を含む返信が途中で終了しました。もう一度お試しください。")
+        plan = self.player_plan
+        partners = [item for item in plan if self.speaker_number(item) != 0]
+        if not partners or not blocks or not all(blocks):
+            raise engine.EngineError("主人公に応じる会話相手の本文がありません。")
+        bodies = []
+        prefix = list(self.leading)
+        if len(blocks) == len(plan):
+            for item, block in zip(plan, blocks):
+                number = self.speaker_number(item)
+                self.check_player_plan_block(block, number)
+                if number == 0:
+                    lines = [(self.player_line(line) or line).removeprefix(PLAYER_CUE) for line in block.splitlines()]
+                    for i, part in enumerate(reply_parts("\n".join(lines))):
+                        if i % 2:
+                            prefix.append("*" + part + "*")
+                        else:
+                            prefix.extend(PLAYER_CUE + line.strip() for line in part.splitlines() if line.strip())
+                else:
+                    bodies.append("\n".join([*prefix, block]))
+                    prefix.clear()
+            if prefix:
+                bodies[-1] += "\n" + "\n".join(prefix)
+        elif len(blocks) == len(partners) and (prefix or any(self.player_line(line) for line in self.lines)):
+            for item, block in zip(partners, blocks):
+                self.check_player_plan_block(block, self.speaker_number(item), folded_partners=len(partners))
+            bodies = blocks
+            bodies[0] = "\n".join([*prefix, bodies[0]])
+        else:
+            raise engine.EngineError("主人公と会話相手の本文の区切りを特定できませんでした。もう一度お試しください。")
+        self.read_plan(partners)
+        for number, body in zip(self.order, bodies):
+            body = "\n".join(self.player_line(line) or line for line in body.splitlines())
+            self.writers[number].publish(body, "done")
+
+    def finish_named(self, answer, *, comfy, turn_marker):
+        if self.finish_reason == "length":
+            raise engine.EngineError("会話モデルの出力上限に達し、返信が途中で終了しました。")
+        if self.finish_reason != "stop" and not (comfy and self.finish_reason is None):
             raise engine.EngineError("話者名付きの返信の完了を確認できませんでした。")
-        plain = self.solo_name and answer.lstrip().startswith(("「", "『", "*"))
-        if plain:
-            answer = self.solo_name + "：" + answer.lstrip()
-        replies = []
+        source = [self.normalize_heading(line) for line in answer.strip().splitlines()]
+        plain = self.single_partner and not any(
+            (label := NAME_LABEL.match(line.strip())) and label[1].strip() in self.speaker_numbers for line in source)
         lines = []
-        after_narrator = False
-        for line in answer.strip().splitlines():
+        replies = [(next(iter(self.writers)), lines)] if plain else []
+        after_aside = False
+        for line in source:
             clean = line.strip()
+            player = self.player_line(line)
+            if player is not None:
+                self.check_nested_heading(player.removeprefix(PLAYER_CUE).lstrip())
+                lines.append(player)
+                after_aside = True
+                continue
+            if clean == END_REPLY and replies:
+                lines.append(clean)
+                continue
             body_line = clean
             label = NAME_LABEL.match(clean)
             if label:
                 name = label[1].strip()
                 if name in NARRATOR_LABELS and name not in self.speaker_numbers:
+                    self.check_nested_heading(clean[label.end():].lstrip())
                     lines.append(line)
-                    after_narrator = True
+                    after_aside = True
                     continue
                 number = self.speaker_numbers.get(name)
                 if number not in self.writers:
                     raise engine.EngineError("返信の話者名を候補の一人に特定できませんでした。")
                 body_line = without_speaker_label(clean, name)
-                if NAME_LABEL.match(body_line):
-                    raise engine.EngineError("同じ行に複数の話者名があります。")
-                if not (replies and after_narrator and replies[-1][0] == number):
+                self.check_nested_heading(body_line)
+                if not (replies and after_aside and replies[-1][0] == number):
                     if replies:
                         lines = []
                     replies.append((number, lines))
-                after_narrator = False
-            if (not replies and not after_narrator) or body_line.startswith(("[", "```")):
+                after_aside = False
+            if (not replies and not after_aside) or body_line.startswith(("[", "```")):
                 raise engine.EngineError("話者名付きの返信の区切りを読み取れませんでした。")
             lines.append(line)
-        bodies = [clean_reply("\n".join(lines), self.writers[number].person["name"]).strip() for number, lines in replies]
-        if not all(bodies):
-            raise engine.EngineError("会話モデルから空の返信が返されました。")
+        bodies = []
+        # TextGenerateV2 returns decoded text and no finish_reason. Without a turn
+        # marker, only accept a self-contained script covering every eligible partner.
+        check_comfy_script = self.finish_reason is None and not turn_marker
+        if check_comfy_script and (plain or {number for number, _ in replies} != set(self.writers)):
+            raise engine.EngineError("話者名付きの返信の完了を確認できませんでした。")
+        for number, lines in replies:
+            lines = "\n".join(lines).strip().splitlines()
+            closed = bool(lines and lines[-1].strip() == END_REPLY)
+            if closed:
+                lines.pop()
+            if any(line.strip() == END_REPLY for line in lines):
+                raise engine.EngineError("話者名付きの返信の区切りを読み取れませんでした。")
+            text = "\n".join(lines)
+            if PLAYER_CUE in text:
+                self.check_player_plan_block(text, number)
+            body = clean_reply(text, self.writers[number].person["name"]).strip()
+            if not body:
+                raise engine.EngineError("会話モデルから空の返信が返されました。")
+            if check_comfy_script and not (closed or CLOSED_SPEECH.fullmatch(body)):
+                raise engine.EngineError("話者名付きの返信の完了を確認できませんでした。")
+            bodies.append(body)
         self.read_plan([{"speaker": number} for number, _ in replies], named=True)
         log = model_log.current.get()
         if log:
@@ -176,15 +391,24 @@ class GroupStream:
         for number, body in zip(self.order, bodies):
             self.writers[number].publish(body, "done")
 
-    def finish(self, answer):
+    def finish(self, answer, *, comfy=False):
+        turn_marker = False
+        if comfy:
+            body, _, last_line = answer.rstrip().rpartition("\n")
+            if last_line.strip() == END_TURN:
+                answer = body
+                turn_marker = True
         if not self.offset:  # ComfyUI and non-streaming compatible servers.
             self.feed(answer)
         self.line(self.tail)
-        if self.named:
-            self.finish_named(answer)
+        if self.player_plan is not None:
+            self.finish_player_plan(turn_marker=turn_marker)
+            return
+        if self.named or (self.leading and self.order is None):
+            self.finish_named(answer, comfy=comfy, turn_marker=turn_marker)
             return
         # Some models stop naturally after their final paragraph without the final separator.
-        if self.finish_reason == "stop" and self.order and self.index == len(self.order) - 1:
+        if (self.finish_reason == "stop" or turn_marker) and self.order and self.index == len(self.order) - 1:
             body = "\n".join(self.lines).strip()
             last_line = body.split("\n")[-1].strip()
             if body and not END_REPLY.startswith(last_line):
@@ -211,6 +435,12 @@ def reply(conf, profile, history, writers, selection, on_plan):
                   "auto": "呼びかけ・質問の相手と場面を読み、自然に応じる人だけを選びます。一人宛てなら、その人だけの返事で構いません。全員に尋ねられたら全員が応じます。"}
     instruction = engine.story_instruction(conf, profile) + "\n\n" + directions[selection]
     instruction += "\n今回発言できる人物（番号は人物設定の掲載順）：" + json.dumps(roster, ensure_ascii=False)
+    instruction += ("\n各発言に付く【宛先】は、その発言を誰に向けたかを示す記録です。過去の発言への返事を今回の返事に混ぜません。"
+                    "今回の話者一覧には上の候補の speaker 番号をそのまま使います。候補が一人でも番号を1に振り直しません。"
+                    "本文の各区切りでは、対応する話者だけが返事をします。同席者への呼びかけや地の文と、その人物自身の台詞を区別します。")
+    if len(writers) == 1:
+        number, writer = next(iter(writers.items()))
+        instruction += f"\n今回返事をするのは「{writer.person['name']}」（speaker={number}）だけです。"
     definitions = profile.get("parameters", [])
     if definitions:
         instruction += ("\n【会話パラメータ】\n" + json.dumps({p["name"]: p["meaning"] for p in definitions}, ensure_ascii=False) +
@@ -238,8 +468,10 @@ def reply(conf, profile, history, writers, selection, on_plan):
     instruction += "\n\n" + FORMAT + "形式例（実際の話者と判定は今回の場面に合わせます）：\n"
     instruction += json.dumps(example, ensure_ascii=False) + "\n" + "\n".join(
         f"（{writers[item['speaker']].person['name']}の台詞と地の文）\n{END_REPLY}" for item in example)
+    if conf["provider"] == "comfy":
+        instruction += f"\n全員分を書き終えたら、最後の {END_REPLY} の次の行に一度だけ {END_TURN} と書きます。"
     stream = GroupStream(writers, selection, on_plan, [profile, *profile.get("companions", [])])
-    answer = engine.generate_text(conf, engine.story_turns(instruction, history), max_tokens=None,
+    answer = engine.generate_text(conf, engine.story_turns(instruction, history),
                                   purpose="reply", on_text=stream.feed,
                                   on_finish=stream.record_finish)
-    stream.finish(answer)
+    stream.finish(answer, comfy=conf["provider"] == "comfy")

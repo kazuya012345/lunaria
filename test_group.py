@@ -225,6 +225,55 @@ class GroupTest(unittest.TestCase):
         self.assertIn(draft["scenario"], messages[0][1])
         self.assertIn(("assistant", draft["introduction"]), messages)
 
+    def test_scripted_opening_repeated_speaker_and_narration(self):
+        name = "ミゼル・ネクロリア"
+        content = ["霧が「忘れられた墓地」を覆う。", "……だれ。", "少女が杖を握った。",
+                   "……あなた、侵入者さん？", "骸骨兵が現れた。"]
+        intro = "\n\n".join([content[0], "**ミゼル**", content[1], content[2], "ミゼル", content[3], content[4]])
+        source = "### 導入文\n" + intro + "\n### 世界観\n雨の国"
+        with patch.object(engine, "generate_text", return_value=json.dumps({
+            "characters": [{"name": name, "greeting": "「……だれ。」"}, {"name": "カイ", "greeting": "待って。"}]
+        })):
+            code, draft = self.api("POST", "/api/profile-import", {"source": source})
+        self.assertEqual(code, 200, draft)
+        profile = draft["profile"]
+        self.assertEqual(profile["introduction"], intro)
+        code, room = self.api("POST", "/api/rooms", {"profile": profile})
+        self.assertEqual(code, 200, room)
+        rid = room["id"]
+        rows = self.api("GET", "/api/rooms/" + rid)[1]["messages"]
+        self.assertEqual([m["content"] for m in rows], [*content, "待って。"])
+        self.assertEqual([m["meta"]["speaker"] for m in rows], ["ナレーション", name, "ナレーション", name, "ナレーション", "カイ"])
+        self.assertEqual([m["meta"].get("speaker_id") for m in rows[:5]], [None, "lead", None, "lead", None])
+        with app.database(write=False) as db:
+            history = app.recent_history(db, rid, profile, db.message(rid, rows[3]["id"])["seq"] + 1)
+            self.assertEqual([m for _, m in history], [r["meta"]["speaker"] + "：" + r["content"] for r in rows[:4]])
+        self.assertEqual(app.opening_script("ミゼル\n\n誰だろう。", [name, "ミゼル・レオン"]), [])
+        self.assertEqual(app.opening_script("カイ：戻ろう。\nミゼル：うん。", ["カイ", name]),
+                         [("カイ", "戻ろう。"), (name, "うん。")])
+
+    def test_existing_scripted_opening_keeps_scene_links_and_later_history(self):
+        profile = app.profile_from({"name": "ミゼル・ネクロリア", "greeting": "誰？",
+                                    "introduction": "ミゼル：誰？\n\n霧が晴れた。\n\nミゼル\n\n待って。"})
+        with app.database() as db:
+            rid = self.room
+            db.rooms[rid]["profile"] = profile
+            intro = app.insert_message(db, rid, "assistant", "text", profile["introduction"], meta={"narrator": True})
+            old = app.insert_message(db, rid, "assistant", "text", "誰？", meta={"speaker_id":"lead","speaker":profile["name"]})
+            user = app.insert_message(db, rid, "user", "text", "立ち止まる。")
+            reply = app.insert_message(db, rid, "assistant", "text", "誰？", meta={"speaker_id":"lead","reply_to":user})
+            job = app.insert_message(db, rid, "user", "request", "場面", meta={"scene_message_ids":[old]})
+        app.setup()
+        with app.database(write=False) as db:
+            rows = db.messages(rid)
+            self.assertEqual([r["content"] for r in rows], ["誰？", "霧が晴れた。", "待って。", "立ち止まる。", "誰？", "場面"])
+            self.assertEqual([r["id"] for r in rows[3:]], [user, reply, job])
+            self.assertEqual((rows[0]["id"], rows[-1]["meta"]["scene_message_ids"]), (intro, [intro]))
+            self.assertEqual([r["seq"] for r in rows], sorted({r["seq"] for r in rows}))
+        app.setup()
+        with app.database(write=False) as db:
+            self.assertEqual(db.messages(rid), rows)
+
     def test_idea_creates_editable_draft_with_separate_player_and_three_partners(self):
         source = "僕は路線図を作る透。霧の駅で駅員、車掌、旅人と出会う。"
         player = {"name": "透", "role": "測量士", "style": "一人称は僕"}
@@ -238,6 +287,7 @@ class GroupTest(unittest.TestCase):
         turns = model.call_args.args[1]
         self.assertEqual(turns[-1], ("user", source))
         self.assertIn("矛盾なく創作", turns[0][1])
+        self.assertIn("10行以上", turns[0][1])
         self.assertEqual(self.api("GET", "/api/rooms")[1], before)
         draft = result["profile"]
         self.assertEqual(draft["protagonist"], player)
@@ -345,7 +395,7 @@ class GroupTest(unittest.TestCase):
                 self.assertEqual(draft["other_characters"], [] if count == 15 else ["灯"])
                 self.assertEqual(draft["protagonist"], player)
                 self.assertIn("1〜15人", generate.call_args.args[1][0][1])
-                self.assertGreater(generate.call_args.kwargs["max_tokens"], 4096)
+                self.assertNotIn("max_tokens", generate.call_args.kwargs)
         draft["companions"][-1]["style"] = "穏やかな敬語"
         for person in [draft, *draft["companions"]]:
             person.update(basics="記" * 1600, appearance="青" * 1600)
@@ -371,25 +421,25 @@ class GroupTest(unittest.TestCase):
             self.assertEqual(self.api("POST", "/api/profile-import", {"source":"字"*64001})[0], 400)
             model.assert_not_called()
 
-    def test_abyss_fits_large_classification_to_remaining_context(self):
-        conf = {**settings.defaults(), "provider":"abyss", "model":"local-model"}
-        raw = {"characters":[{"name":f"部員{i}"} for i in range(1,16)], "introduction":"部室に全員が集まった。"}
-        response = {"choices":[{"message":{"content":json.dumps(raw)}}]}
-        def backend(base, path, payload, **kwargs):
-            if "max_tokens" in payload:
-                self.assertGreater(payload["max_tokens"], 0)
-                error = engine.HTTPError(base + path, 400, "Bad Request", {}, io.BytesIO())
-                self.addCleanup(error.close)
-                raise engine.EngineError(f"prompt (11000 tokens) + max tokens ({payload['max_tokens']}) exceeds the context (32768)") from error
-            return response
-        with patch.object(engine, "request", side_effect=backend) as send:
-            draft = profile_import.classify(conf, "設定資料。" * 3000, app.PERSONAL, app.FIELDS)
-        self.assertEqual(len(app.cast(draft)), 15)
-        first, retry = [call.args[2] for call in send.call_args_list]
-        self.assertIs(first["strata_checkpoint"], False)
-        self.assertEqual(first["reasoning_effort"], conf["abyss_aux_effort"])
-        self.assertNotIn("max_tokens", retry)
-        self.assertEqual(retry, {key:value for key, value in first.items() if key != "max_tokens"})
+    def test_profile_creation_and_repair_send_no_output_cap_to_abyss(self):
+        conf = {**settings.defaults(), "provider": "abyss", "model": "local-model"}
+        source = "設定資料。" * 3000
+        raw = {"characters": [{"name": f"部員{i}"} for i in range(1, 16)], "protagonist": {},
+               "location": "部室", "scenario": "新入部員を迎える", "introduction": "部室に全員が集まった。"}
+        responses = [{"choices": [{"message": {"content": text}}]} for text in ("{", json.dumps(raw))]
+        for mode in ("classify", "generate"):
+            with self.subTest(mode=mode), patch.object(engine, "request", side_effect=responses) as send:
+                draft = profile_import.classify(conf, source, app.PERSONAL, app.FIELDS, mode=mode)
+                self.assertEqual(len(app.cast(draft)), 15)
+                self.assertEqual(send.call_count, 2)
+                for call in send.call_args_list:
+                    payload = call.args[2]
+                    self.assertNotIn("max_tokens", payload)
+                    self.assertNotIn("max_completion_tokens", payload)
+                    self.assertIs(payload["strata_checkpoint"], False)
+                    self.assertEqual(payload["reasoning_effort"], conf["abyss_aux_effort"])
+                    self.assertEqual(payload["messages"][1]["content"], source)
+                self.assertIn("修正", send.call_args.args[2]["messages"][-1]["content"])
 
     def test_written_opening_and_invalid_import(self):
         opening = "風が止む。\n\n「聞こえた？」"
@@ -523,7 +573,6 @@ class GroupTest(unittest.TestCase):
         for answer, target in [(group_answer((2, "別の人")), "lead"),
                                (group_answer((judged, "一人だけ")), "all"),
                                (group_answer((judged, "一回目"), (judged, "二回目")), "auto"),
-                               (group_answer((1, "判定なし")), "auto"),
                                (group_answer((judged, "途中まで")).removesuffix("[/reply]"), "lead")]:
             with self.subTest(answer=answer), patch.object(engine, "generate_text", return_value=answer) as model:
                 mid = app.enqueue(self.room, {"kind": "text", "content": "どうしたの？", "target": target})["id"]
@@ -531,6 +580,206 @@ class GroupTest(unittest.TestCase):
                 self.assertEqual(model.call_count, 1)
                 self.assertFalse(any(m["status"] == "done" and m["meta"].get("reply_to") == mid for m in turns))
                 self.assertEqual(self.api("GET", "/api/rooms/" + self.room)[1]["scores"], {})
+
+    def test_planned_reply_to_one_partner_never_streams_another_speakers_line(self):
+        cfg = {"mode": "auto", "initial": 40, "rules": {}}
+        partners = [{**person, "affinity": cfg} for person in self.profiles["companions"]]
+        profile = {**self.profiles, "affinity": cfg, "companions": partners}
+        target = partners[0]["id"]  # カイ is number 2 in the full roster.
+        judgment = {"speaker": 2, "delta": 3, "reason": "気づいた", "actions": []}
+        for other in ("ユイ", "車掌", "【ユイ】", "**ユイ**"):
+            with self.subTest(other=other):
+                with app.database() as db:
+                    self.room = app.create_room(db, profile, "stars")
+                published = []
+                original_publish = app.ReplyWriter.publish
+
+                def record_publish(writer, text, status="streaming"):
+                    published.append(text)
+                    original_publish(writer, text, status)
+
+                def stream(conf, turns, *, on_text, on_finish, **kwargs):
+                    cumulative = ""
+                    for part in (json.dumps([judgment]) + "\n", other, "：「私が代わりに話すよ」", "\n[/reply]"):
+                        cumulative += part
+                        on_text(cumulative)
+                    on_finish("stop")
+                    return cumulative
+
+                with patch.object(app.ReplyWriter, "publish", record_publish), \
+                     patch.object(engine, "generate_text", side_effect=stream) as model:
+                    mid = app.enqueue(self.room, {"kind": "text", "target": target, "content": "カイはどう思う？"})["id"]
+                    failed = self.wait(mid, "failed")
+                model.assert_called_once()
+                self.assertFalse(any("代わりに" in text or other + "：" in text for text in published), published)
+                self.assertFalse(any(m["role"] == "assistant" and m["status"] == "done" for m in failed))
+                self.assertEqual(self.api("GET", "/api/rooms/" + self.room)[1]["scores"], {})
+
+                correct = "「ユイ、発車時刻を確認してくれる？」\n*カイはユイの方を見た。*"
+                answer = group_answer((judgment, "カイ：" + correct))
+                with patch.object(engine, "generate_text", return_value=answer) as model:
+                    rows = self.wait(app.enqueue(self.room, {"retry": mid})["id"])
+                model.assert_called_once()
+                self.assertEqual([(m["meta"]["speaker_id"], m["content"]) for m in rows if m["role"] == "assistant"],
+                                 [(target, correct)])
+                self.assertEqual(self.api("GET", "/api/rooms/" + self.room)[1]["scores"], {target: 43})
+
+    def test_switching_recipient_preserves_each_story_turns_addressee(self):
+        kai, yui = self.profiles["companions"]
+        text = "一緒に行ける？"
+        path = "/api/rooms/" + self.room
+        responses = [{"choices": [{"message": {"content": group_answer((number, reply))}, "finish_reason": "stop"}]}
+                     for number, reply in [(2, "「僕は行けるよ」"), (3, "「私も」")]]
+        with patch.object(engine, "request", side_effect=responses) as backend:
+            for person in (kai, yui):
+                status, accepted = self.api("POST", path + "/messages", {"kind": "text", "content": text, "target": person["id"]})
+                self.assertEqual(status, 202)
+                self.wait(accepted["id"])
+        kai_input = "【宛先】カイ（人物番号2）\n" + text
+        yui_input = "【宛先】ユイ（人物番号3）\n" + text
+        self.assertEqual([[m["content"] for m in call.args[2]["messages"] if m["role"] == "user"]
+                          for call in backend.call_args_list], [[kai_input], [kai_input, yui_input]])
+        visible = self.api("GET", path)[1]["messages"]
+        with app.database(write=False) as db:
+            stored = db.messages(self.room)
+        for messages in (visible, stored):
+            self.assertEqual([(m["content"], m["meta"]["target"]) for m in messages if m["role"] == "user"],
+                             [(text, kai["id"]), (text, yui["id"])])
+            self.assertEqual([m["meta"]["speaker_id"] for m in messages if m["role"] == "assistant"], [kai["id"], yui["id"]])
+
+    def test_group_retry_keeps_only_the_correctly_attributed_completed_speaker(self):
+        cfg = {"mode": "auto", "initial": 40, "rules": {}}
+        kai = {**self.profiles["companions"][0], "affinity": cfg}
+        profile = {**self.profiles, "name": "澪", "affinity": cfg, "companions": [kai]}
+        with app.database() as db:
+            self.room = app.create_room(db, profile, "stars")
+        first = {"speaker": 2, "delta": 2, "reason": "うれしい", "actions": []}
+        second = {**first, "speaker": 1, "delta": 3}
+        bad = group_answer((first, "カイ：「僕は行くよ」"), (second, "カイ：「僕も行くよ」"))
+        with patch.object(engine, "generate_text", return_value=bad):
+            mid = app.enqueue(self.room, {"kind": "text", "target": "all", "content": "みんな行く？"})["id"]
+            failed = self.wait(mid, "failed")
+        done = [m for m in failed if m["role"] == "assistant" and m["status"] == "done"]
+        self.assertEqual([(m["meta"]["speaker_id"], m["content"]) for m in done], [(kai["id"], "「僕は行くよ」")])
+        path = "/api/rooms/" + self.room
+        self.assertEqual(self.api("GET", path)[1]["scores"], {kai["id"]: 42})
+
+        with patch.object(engine, "generate_text", return_value=group_answer((second, "私は切符を買うね。"))) as model:
+            rows = self.wait(app.enqueue(self.room, {"retry": mid})["id"])
+        model.assert_called_once()
+        self.assertEqual([m["meta"]["speaker_id"] for m in rows if m["role"] == "assistant"], [kai["id"], "lead"])
+        self.assertEqual(self.api("GET", path)[1]["scores"], {kai["id"]: 42, "lead": 43})
+
+    def test_player_first_group_formats_only_score_the_partner(self):
+        profile = app.profile_from({**self.profiles, "protagonist":{"name":"透"}, "affinity":{"mode":"auto","initial":42,"rules":{}},
+                                    "parameters":[{"name":"緊張","initial":50,"meaning":"緊張の強さ"}]})
+        player = {"speaker":0, "delta":5, "actions":[], "reason":"主人公",
+                  "parameters":{"緊張":{"value":1,"reason":"主人公"}}}
+        partner = {"speaker":1, "delta":2, "actions":[], "reason":"呼びかけ",
+                   "parameters":{"緊張":{"value":45,"reason":"気づいた"}}}
+        cue, speech = "【主人公】「待って」", "「どうしたの？」"
+        combined = cue + "\n" + speech
+        plan = json.dumps([partner], ensure_ascii=False)
+        for text in (group_answer((partner, combined)), cue + "\n" + plan + "\n" + speech + "\n[/reply]",
+                     group_answer((player, "「待って」"), (partner, speech)),
+                     json.dumps([player, partner]) + "\n" + combined + "\n[/reply]",
+                     json.dumps([0, partner]) + "\n透（主人公）：「待って」\n[/reply]\n" + speech + "\n[/reply]",
+                     group_answer(({**player, "speaker":"透"}, "透：「待って」"), ({**partner, "speaker":"1"}, speech))):
+            with app.database() as db:
+                self.room = app.create_room(db, profile, "stars")
+            def stream(conf, messages, **kwargs):
+                for end in range(1, len(text) + 1, 7):
+                    kwargs["on_text"](text[:end])
+                kwargs["on_text"](text)
+                kwargs["on_finish"]("stop")
+                return text
+            with patch.object(engine, "generate_text", side_effect=stream) as model:
+                mid = app.enqueue(self.room, {"kind":"text", "content":""})["id"]
+                turns = self.wait(mid)
+            self.assertEqual(model.call_count, 1)
+            self.assertEqual([m["role"] for m in turns], ["user", "assistant"])
+            self.assertEqual(turns[0]["meta"]["group_speakers"], ["lead"])
+            self.assertEqual(turns[1]["content"], combined)
+            self.assertEqual([(s["kind"], s["text"]) for s in turns[1]["segments"]],
+                             [("protagonist","待って"), ("speaker",speech)])
+            self.assertEqual(turns[1]["meta"]["affinity"]["score"], 44)
+            self.assertEqual(next(iter(turns[1]["meta"]["parameters"].values()))["value"], 45)
+
+    def test_player_leading_named_fallback_and_missing_judgment(self):
+        cfg = {"mode":"auto","initial":42,"rules":{}}
+        profile = {**self.profiles, "protagonist":{"name":"透"}, "affinity":cfg,
+                   "companions":[{**p,"affinity":cfg} for p in self.profiles["companions"]]}
+        with app.database() as db:
+            self.room = app.create_room(db, profile, "stars")
+        cue = "【主人公】「待って」"
+        response = {"choices":[{"message":{"content":"透：「待って」\nカイ：「どうした？」"}, "finish_reason":"stop"}]}
+        with patch.object(engine, "request", return_value=response):
+            mid = app.enqueue(self.room, {"kind":"text","content":"出発しよう"})["id"]
+            reply = self.wait(mid)[-1]
+        self.assertEqual(reply["content"], cue + "\n「どうした？」")
+        self.assertEqual(reply["meta"]["speaker"], "カイ")
+        self.assertTrue(reply["meta"]["affinity"]["unavailable"])
+        valid = {"speaker":2,"delta":2,"actions":[],"reason":"嬉しい"}
+        for invalid in ({"speaker":1}, {"speaker":1,"delta":15,"actions":[],"reason":"範囲外"}):
+            answer = group_answer((invalid, "道はこっち。"), (valid, "行こう。"))
+            with patch.object(engine, "generate_text", return_value=answer):
+                mid = app.enqueue(self.room, {"kind":"text","content":"道は？"})["id"]
+                turns = self.wait(mid)
+            one, two = turns[-2:]
+            self.assertTrue(one["meta"]["affinity"]["unavailable"])
+            self.assertEqual(one["meta"]["affinity"]["score"], 42)
+            self.assertEqual(two["meta"]["affinity"]["score"] - two["meta"]["affinity"]["before"], 2)
+
+    def test_incomplete_player_plan_retries_without_doubling_scores(self):
+        cfg = {"mode":"auto","initial":40,"rules":{}}
+        profile = {**self.profiles, "affinity":cfg, "companions":[{**self.profiles["companions"][0],"affinity":cfg}]}
+        with app.database() as db:
+            self.room = app.create_room(db, profile, "stars")
+        first = {"speaker":1,"delta":2,"reason":"気づいた","actions":[]}
+        second = {**first, "speaker":2}
+        answer = group_answer((first, "「急ごう」"), ({"speaker":"主人公"}, "「どうして？」"), (second, "「終電だよ」"))
+        bad = {"choices":[{"message":{"content":answer.removesuffix("[/reply]")}, "finish_reason":"length"}]}
+        with patch.object(engine, "request", return_value=bad):
+            mid = app.enqueue(self.room, {"kind":"text","content":"駅が見えた","target":"all"})["id"]
+            rows = self.wait(mid, "failed")
+        self.assertEqual(len(rows), 1)
+        self.assertNotIn("group_speakers", rows[0]["meta"])
+        with patch.object(engine, "generate_text", return_value=answer):
+            self.assertEqual(app.enqueue(self.room, {"retry":mid})["id"], mid)
+            rows = self.wait(mid)
+        self.assertEqual([m["content"] for m in rows[1:]], ["「急ごう」", "【主人公】「どうして？」\n「終電だよ」"])
+        self.assertEqual([m["meta"]["affinity"]["score"] for m in rows[1:]], [42, 42])
+
+    def test_ambiguous_player_blocks_never_apply_another_partners_score(self):
+        cfg = {"mode": "auto", "initial": 40, "rules": {}}
+        profile = {**self.profiles, "name": "澪", "affinity": cfg,
+                   "companions": [{**self.profiles["companions"][0], "name": "凪", "affinity": cfg}]}
+        with app.database() as db:
+            self.room = app.create_room(db, profile, "stars")
+        first = {"speaker": 1, "delta": 2, "reason": "気づいた", "actions": []}
+        second = {**first, "speaker": 2}
+        plan = json.dumps([{"speaker": 0}, first, second]) + "\n"
+        player = "【主人公】「待って」\n*私は傘を握った。*"
+        for content, target in [
+            (plan + player + "\n[/reply]\n澪：「こちらへ」\n[/reply]", "all"),
+            (plan + player + "\n「待ってってば」\n[/reply]\n「こちらへ」\n[/reply]", "all"),
+            (plan + player + "\n[/reply]\n凪：「こちらへ」\n[/reply]\n澪：「こっちだ」\n[/reply]", "all"),
+            (player, "lead"),
+            ("澪：\n" + player, "lead"),
+        ]:
+            response = {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
+            with self.subTest(content=content), patch.object(engine, "request", return_value=response):
+                mid = app.enqueue(self.room, {"kind": "text", "content": "駅はどこ？", "target": target})["id"]
+                rows = self.wait(mid, "failed")
+                self.assertNotIn("group_speakers", rows[-1]["meta"])
+                self.assertFalse(any(row["role"] == "assistant" for row in rows))
+                self.assertEqual(self.api("GET", "/api/rooms/" + self.room)[1]["scores"], {})
+
+        valid = plan + player + "\n澪：「こちらへ」\n[/reply]\n凪：「切符売り場だよ」\n[/reply]"
+        with patch.object(engine, "generate_text", return_value=valid):
+            rows = self.wait(app.enqueue(self.room, {"kind": "text", "content": "案内して", "target": "all"})["id"])
+        self.assertEqual([(m["meta"]["speaker"], m["meta"]["affinity"]["score"], m["content"])
+                          for m in rows[-2:]], [("澪", 42, player + "\n「こちらへ」"), ("凪", 42, "「切符売り場だよ」")])
 
     def test_edit_individual_character_notes(self):
         path = "/api/rooms/" + self.room
@@ -620,6 +869,43 @@ class GroupTest(unittest.TestCase):
                 repair = model.call_args.args[1][-1][1]
                 self.assertIn("発言する人：主人公（ユーザー）", repair)
                 self.assertIn("宛先：全員", repair)
+
+    def test_suggestion_directions_stay_out_of_history_and_survive_retry(self):
+        route = "/api/rooms/" + self.room + "/suggestions"
+        directions = "相手を励ましたい。\n*傘を少し傾ける*"
+        replies = json.dumps([{"speaker": "user", "situation": "傘を差し出す。", "reply": line}
+                              for line in ("一緒に行こう。", "少し休んでいく？", "僕が隣にいるよ。")])
+        with app.database() as db:
+            app.insert_message(db, self.room, "user", "text", "雨が降ってきたね。")
+            before = app.entries(db, self.room)
+        with patch.object(engine, "generate_text", side_effect=["[]", replies]) as model:
+            code, result = self.api("POST", route, {"target": "all", "directions": "  " + directions + "　"})
+        self.assertEqual(code, 200)
+        self.assertEqual(len(result["suggestions"]), 3)
+        self.assertEqual(model.call_count, 2)
+        for call in model.call_args_list:
+            instruction, source = [text for _, text in call.args[1]]
+            self.assertIn("3案すべてにその意図を反映", instruction)
+            history, draft = source.split("【返信候補の方向性（未送信の下書き）】\n")
+            self.assertIn("雨が降ってきたね。", history)
+            self.assertIn("宛先：全員", history)
+            self.assertNotIn("相手を励ましたい", history)
+            self.assertEqual(json.JSONDecoder().raw_decode(draft)[0], directions)
+            self.assertNotIn("max_tokens", call.kwargs)
+        with app.database(write=False) as db:
+            self.assertEqual(app.entries(db, self.room), before)
+
+        with patch.object(engine, "generate_text", return_value=replies) as model:
+            for body in ({}, {"directions": "　\n "}):
+                self.assertEqual(self.api("POST", route, body)[0], 200)
+            omitted, blank = model.call_args_list
+            self.assertEqual(omitted.args[1], blank.args[1])
+            self.assertNotIn("未送信の下書き", blank.args[1][-1][1])
+        with patch.object(engine, "generate_text", return_value=replies) as model:
+            self.assertEqual(self.api("POST", route, {"directions": "あ" * 4000})[0], 200)
+            for invalid in (None, 1, [], "あ" * 4001):
+                self.assertEqual(self.api("POST", route, {"directions": invalid})[0], 400)
+            model.assert_called_once()
 
     def test_reply_and_auxiliary_effort_in_model_requests(self):
         history = [("user", "こんにちは")]
@@ -732,7 +1018,8 @@ class GroupTest(unittest.TestCase):
             nonlocal now
             now += seconds
         conf = {**settings.defaults(), "provider": "comfy", "chat_timeout_seconds": 1}
-        with patch.object(engine, "request", side_effect=[{"prompt_id": "job"}, {}, {}]) as request, \
+        schema = {"TextGenerateV2": {"input": {"required": {"max_length": ["INT", {"max": 8192}]}}}}
+        with patch.object(engine, "request", side_effect=[schema, {"prompt_id": "job"}, {}, {}]) as request, \
                 patch.object(engine.time, "monotonic", side_effect=lambda: now), patch.object(engine.time, "sleep", advance):
             with self.assertRaisesRegex(engine.EngineTimeout, "1秒.*タイムアウト"):
                 engine.generate_text(conf, [("user", "こんにちは")])
@@ -1216,6 +1503,34 @@ class GroupTest(unittest.TestCase):
             mid = app.enqueue(self.room, {"kind": "text", "content": "いる？", "target": first["id"]})["id"]
             self.assertEqual(len(self.wait(mid, "failed")), 1)
 
+    def test_comfy_named_replies_require_a_complete_turn_or_all_delimited_speakers(self):
+        profile = {**self.profiles, "companions": self.profiles["companions"][:1]}
+        with app.database() as db:
+            self.room = app.create_room(db, profile, "stars")
+        self.api("PUT", "/api/settings", {"provider": "comfy", "model": "local"})
+        schema = {"TextGenerateV2": {"input": {"required": {"max_length": ["INT", {"max": 8192}]}}}}
+        first = profile["name"] + "：「行こう」"
+        second = "カイ：「切符を買うよ」"
+        for content, target, expected in [
+            (first + "\n" + second, "all", ["「行こう」", "「切符を買うよ」"]),
+            (first + "\n[/reply]\nカイ：ついてきて。\n[/reply]", "all", ["「行こう」", "ついてきて。"]),
+            (first, "auto", []),
+            (first + "\n[/reply]", "auto", []),
+            (first + "\nカイ：「切符を", "all", []),
+            (first + "\nカイ：切符を", "all", []),
+            (first + "\n[/turn]", "all", []),
+            (second + "\n*カイが立ち上がる。*\n[/reply]\n[/turn]", "auto", ["「切符を買うよ」\n*カイが立ち上がる。*"]),
+            (second + "\n[/rep", "auto", []),
+        ]:
+            with self.subTest(content=content, target=target), patch.object(engine, "request", return_value=schema), \
+                 patch.object(engine, "run", return_value={"3": {"text": [content]}}) as graph:
+                mid = app.enqueue(self.room, {"kind": "text", "content": "聞こえる？", "target": target})["id"]
+                rows = self.wait(mid, "done" if expected else "failed")
+                self.assertEqual([m["content"] for m in rows if m["meta"].get("reply_to") == mid], expected)
+                self.assertIn("[/turn]", graph.call_args.args[1]["2"]["inputs"]["prompt"])
+                if not expected:
+                    self.assertNotIn("group_speakers", rows[-1]["meta"])
+
     def test_retry_keeps_partial_until_replacement_and_applies_affinity_once(self):
         cfg = {"mode": "auto", "initial": 55, "rules": {}}
         profile = {**self.profiles, "affinity": cfg, "companions": [{**self.profiles["companions"][0], "affinity": cfg}]}
@@ -1387,7 +1702,8 @@ class GroupTest(unittest.TestCase):
             self.assertEqual(messages[-1]["meta"]["speaker"], "カイ")
             self.assertEqual(messages[-1]["parts"], ["", "波が砕けた。", ""])
             self.assertEqual(model.call_count, 1)
-            self.assertEqual(model.call_args.args[1][-1], ("user", app.CONTINUE_SCENE))
+            self.assertEqual(model.call_args.args[1][-1], ("user", "【宛先】カイ（人物番号2）\n" + app.CONTINUE_SCENE))
+            self.assertEqual(messages[0]["content"], "")
         for body in ({"kind": "request", "content": " "}, {"kind": "text", "content": 7}):
             self.assertEqual(self.api("POST", path + "/messages", body)[0], 400)
         with patch.object(app.threading, "Thread"):
@@ -1463,6 +1779,43 @@ class GroupTest(unittest.TestCase):
         self.assertIn("*澪が窓を閉める。*", messages[-1][1])
         self.assertEqual(NARRATION.split("**強調** と片側の *"), ["**強調** と片側の *"])
 
+    def test_generated_player_lines_in_solo_group_and_continuation(self):
+        passage = "「鐘が聞こえた？」\n*足が止まる。*\n【主人公】「次の列車かな？」\n「耳を澄まして」"
+        expected = [("speaker", "「鐘が聞こえた？」"), ("narrator", "足が止まる。"),
+                    ("protagonist", "次の列車かな？"), ("speaker", "「耳を澄まして」")]
+        for grouped in (False, True):
+            profile = {**self.profiles, "protagonist": {"name": "透"},
+                       "companions": self.profiles["companions"] if grouped else []}
+            with app.database() as db:
+                self.room = app.create_room(db, profile, "stars")
+            answer = group_answer((1, passage)) if grouped else passage
+            with patch.object(engine, "generate_text", return_value=answer) as model:
+                mid = app.enqueue(self.room, {"kind": "text", "content": "" if grouped else "あれ？"})["id"]
+                rows = self.wait(mid)
+            self.assertEqual(model.call_count, 1)
+            self.assertIn("10行以上", model.call_args.args[1][0][1])
+            self.assertEqual([r["role"] for r in rows], ["user", "assistant"])
+            self.assertEqual([(s["kind"], s["text"]) for s in rows[-1]["segments"]], expected)
+            with app.database(write=False) as db:
+                self.assertIn("透（主人公）：次の列車かな？", app.recent_history(db, self.room, profile)[-1][1])
+                self.assertIn("【主人公】「次の列車かな？」", app.recent_history(db, self.room, profile, for_story=True)[-1][1])
+        for prefix in ["【", "【主", "【主人公", "【主人公】", "【主人公】「"]:
+            self.assertEqual(app.player_segments("「声だ」\n" + prefix, partial=True), [{"kind":"speaker","text":"「声だ」"}])
+        self.assertEqual(app.player_segments("【主人公】「次の", partial=True), [{"kind":"protagonist","text":"次の"}])
+        echoed = "ナレーション：足が止まる。\n【主人公】「誰？」\n澪：「私だよ」"
+        self.assertEqual(app.clean_reply(echoed, "澪"), "*足が止まる。*\n【主人公】「誰？」\n「私だよ」")
+
+    def test_protagonist_in_opening_is_an_assistant_story_line(self):
+        profile = {**self.profiles, "protagonist": {"name":"透"}, "introduction":
+                   "*灯りがともる。*\n【主人公】「誰？」\n\nカイ\n\n僕だよ。"}
+        with app.database() as db:
+            rid = app.create_room(db, profile, "stars")
+            rows = app.entries(db, rid)
+            self.assertEqual([r["meta"]["speaker"] for r in rows], ["ナレーション", "透", "カイ"])
+            self.assertEqual(rows[1]["segments"], [{"kind":"protagonist","text":"誰？"}])
+            self.assertEqual(rows[1]["role"], "assistant")
+            self.assertEqual(app.recent_history(db, rid, profile, for_story=True)[1], ("assistant", "【主人公】「誰？」"))
+
     def test_portrait_candidates_use_current_settings_and_only_save_on_adoption(self):
         path = "/api/references/generate"
         room_path = "/api/rooms/" + self.room
@@ -1477,6 +1830,7 @@ class GroupTest(unittest.TestCase):
             if route == "/chat/completions":
                 self.assertEqual(base, conf["chat_url"])
                 self.assertEqual(body["model"], conf["model"])
+                self.assertNotIn("max_tokens", body)
                 source = body["messages"][1]["content"]
                 self.assertEqual(body["messages"][0]["content"].endswith(engine.IMAGE_DIRECTIONS_RULE), bool(graphs))
                 for expected in ("栞", "銀髪と紺の外套", "冬の港町"):
@@ -1551,7 +1905,9 @@ class GroupTest(unittest.TestCase):
             self.assertEqual(ref.mode, "RGBA")
         request = {"kind":"request", "content":"橋を渡る", "size":"wide", "directions":"夕日"}
         self.assertEqual(self.api("POST", route + "/messages", request)[0], 400)
-        self.api("PUT", route, {"profile":{**self.profiles, "reference":lead}})
+        kai, yui = self.profiles["companions"]
+        self.api("PUT", route, {"profile":{**self.profiles, "reference":lead,
+                                          "companions":[{**kai, "reference":lead}, yui]}})
         other = "1" * 32 + ".png"
         image_url = "/images/" + other
         (app.DATA / "images" / other).write_bytes(png("blue"))
@@ -1566,6 +1922,16 @@ class GroupTest(unittest.TestCase):
                 patch.object(engine, "request", return_value=png("green")), patch.object(engine, "run", return_value=record) as run:
             default = self.wait(app.enqueue(self.room, request)["id"])[-1]["meta"]
             self.assertEqual(default["references"], [[self.profiles["name"], lead]])
+            with app.database() as db:
+                scene = app.insert_message(db, self.room, "assistant", "text", "「橋を渡ろう」",
+                                           meta={"speaker_id":kai["id"]})
+                missing = app.insert_message(db, self.room, "user", "text", "行こう", meta={"target":yui["id"]})
+            for options in ({"scene_message_ids":[scene]}, {"reference_person_id":kai["id"],"moss_references":[lead]}):
+                meta = self.wait(app.enqueue(self.room, {**request, **options})["id"])[-1]["meta"]
+                self.assertEqual(meta["references"], [[kai["name"], lead]])
+            self.assertEqual(self.api("POST", route + "/messages", {**request,"scene_message_ids":[missing]})[0], 400)
+            manual = self.wait(app.enqueue(self.room, {**request,"scene_message_ids":[missing],"moss_references":[extra]})["id"])[-1]
+            self.assertEqual(manual["meta"]["references"], [["アップロード画像", extra]])
             with patch.object(engine, "run", side_effect=engine.EngineError("一時エラー")):
                 mid = app.enqueue(self.room, {**request,"moss_references":[extra, image_url, lead]})["id"]
                 self.wait(mid, "failed")
@@ -1670,7 +2036,7 @@ class GroupTest(unittest.TestCase):
         output = {"save": {"images": [{"filename": "anima.png", "subfolder": "", "type": "output"}]}}
         request = {"kind": "request", "content": "港の二人", "size": "wide", "directions": directions}
         self.assertEqual(self.api("POST", room_path + "/messages", request)[0], 400)
-        def write(conf, turns, max_tokens):
+        def write(conf, turns):
             if turns[0][1].endswith(engine.IMAGE_DIRECTIONS_RULE):
                 return '{"prompt":"Travelers in sunlight."}'
             return "Travelers in sunlight."
@@ -1721,11 +2087,85 @@ class GroupTest(unittest.TestCase):
                     self.assertEqual(graph["positive"]["inputs"]["clip"], ["lora",1] if lora else ["clip",0])
             upload.assert_not_called()
 
+    def test_scene_reference_person_controls_minimax_uploads_and_survives_retry(self):
+        kai, yui = self.profiles["companions"]
+        profile = {**self.profiles, "reference":"a"*64, "companions":[{**kai, "reference":"b"*64}, yui],
+                   "protagonist":{"name":"透", "reference":"c"*64}}
+        with app.database() as db:
+            rid = self.room = app.create_room(db, profile, "stars")
+            def scene(role, **meta):
+                return app.insert_message(db, rid, role, "text", "橋で雨宿り", meta=meta)
+            actor = scene("assistant", speaker_id=kai["id"])
+            named = scene("assistant", speaker=kai["name"])
+            addressed = scene("user", target=kai["id"])
+            narrator = scene("assistant", narrator=True)
+            player = scene("assistant", protagonist=True)
+            missing = scene("user", target=yui["id"])
+            removed = scene("assistant", speaker_id="f"*32)
+        base = {"kind":"request", "content":"夕暮れの人物"}
+        all_refs = engine.image_refs(profile)
+        png = b"\x89PNG\r\n\x1a\n"
+        with patch.object(engine, "generate_text", return_value="A portrait in the rain.") as writer, \
+                patch.object(engine, "upload_ref", return_value="subject.png") as upload, \
+                patch.object(engine, "render_image", side_effect=lambda conf, prompt, *args, **kw: (png, prompt)):
+            for options, expected in [
+                    ({"scene_message_ids":[actor]}, [all_refs[1]]),
+                    ({"scene_message_ids":[named, addressed, narrator]}, [all_refs[1]]),
+                    ({"scene_message_ids":[player]}, [all_refs[2]]),
+                    ({"scene_message_ids":[player, actor]}, all_refs),
+                    ({"scene_message_ids":[actor], "target":"lead"}, [all_refs[1]]),
+                    ({"scene_message_ids":[narrator], "target":kai["id"]}, [all_refs[1]]),
+                    ({"scene_message_ids":[actor], "reference_person_id":"lead"}, [all_refs[0]]),
+                    ({"scene_message_ids":[actor], "reference_person_id":"all"}, all_refs),
+                    ({}, all_refs)]:
+                with self.subTest(options=options):
+                    upload.reset_mock()
+                    result = self.wait(app.enqueue(rid, {**base, **options})["id"])[-1]
+                    self.assertEqual([tuple(ref) for ref in result["meta"]["references"]], expected)
+                    self.assertEqual([call.args[1] for call in upload.call_args_list], [ident for _, ident in expected])
+                    source = writer.call_args.args[1][1][1]
+                    manifest = "\n".join(f"<Picture {i}> = {name}" for i, (name, _) in enumerate(expected, 1))
+                    self.assertIn("参照画像と人物の対応：\n" + manifest + "\n\n", source)
+            for options in ({"scene_message_ids":[missing]}, {"scene_message_ids":[removed]},
+                            {"reference_person_id":"unknown"}, {"reference_person_id":[]},
+                            {"reference_person_id":yui["id"]}):
+                with self.subTest(invalid=options):
+                    upload.reset_mock()
+                    status, _ = self.api("POST", "/api/rooms/" + rid + "/messages", {**base, **options})
+                    self.assertEqual(status, 400)
+                    upload.assert_not_called()
+            with patch.object(engine, "render_image", side_effect=engine.EngineError("offline")):
+                mid = app.enqueue(rid, {**base, "scene_message_ids":[actor]})["id"]
+                self.wait(mid, "failed")
+            with app.database() as db:
+                db.rooms[rid]["profile"]["companions"][0]["reference"] = "d"*64
+                db.preferences["image_engine"] = "anima"
+            upload.reset_mock()
+            result = self.wait(app.enqueue(rid, {"retry":mid, "reference_person_id":"lead"})["id"])[-1]["meta"]
+            self.assertEqual(result["image_engine"], "minimax")
+            self.assertEqual([tuple(ref) for ref in result["references"]], [all_refs[1]])
+            self.assertEqual(upload.call_args.args[1], "b"*64)
+
+    def test_solo_scene_defaults_to_lead_but_preserves_multiple_selected_people(self):
+        solo = {**self.profiles, "companions":[], "reference":"a"*64, "protagonist":{"name":"透", "reference":"b"*64}}
+        lead, player = engine.image_refs(solo)
+        with app.database(write=False) as db:
+            resolve = lambda rows, body: app.scene_references(db, solo, rows, body, "minimax")
+            self.assertEqual(resolve([], {}), [lead])
+            self.assertEqual(resolve([{"role":"assistant","meta":{"narrator":True}}], {}), [lead])
+            self.assertEqual(resolve([], {"reference_person_id":"all"}), [lead, player])
+            self.assertEqual(resolve([{"role":"assistant", "meta":{"speaker_id":"lead"}},
+                                      {"role":"assistant", "meta":{"protagonist":True}}], {}), [lead, player])
+
     def test_chat_model_composes_selected_and_manual_image_prompts(self):
         profile = {**self.profiles, "reference": "a" * 64}
         with app.database() as db:
             self.room = app.create_room(db, profile, "stars")
-            app.insert_message(db, self.room, "user", "text", "港は夜明けだ。")
+            app.insert_message(db, self.room, "assistant", "text", "*澪は紺のコートに着替えた。*")
+            for i in range(12):
+                app.insert_message(db, self.room, "user", "text", f"波が{i + 1}回寄せた。")
+            dawn = app.insert_message(db, self.room, "user", "text", "港は夜明けだ。")
+            app.insert_message(db, self.room, "assistant", "text", "*ユイがランタンを澪に渡した。*")
             scene = app.insert_message(db, self.room, "assistant", "text", "見て。 *澪がランタンを掲げる。*",
                                        meta={"speaker": "澪"})
             app.insert_message(db, self.room, "assistant", "text", "その後、列車が到着した。", meta={"speaker": "ユイ"})
@@ -1756,7 +2196,7 @@ class GroupTest(unittest.TestCase):
                 return b"\x89PNG\r\n\x1a\n"
             self.fail(path)
         with patch.object(engine, "request", side_effect=service), patch.object(engine, "upload_ref", return_value="ref.png"):
-            cases = [([scene], "", ""), ([scene], "手元を大きく", ""), ([scene], "", "木版画風"),
+            cases = [([scene], "", ""), ([scene, dawn], "手元を大きく", ""), ([scene], "", "木版画風"),
                      ([], "人物の後ろ姿を描く", "逆光のシルエット"), ([], "舟を見送る", "")]
             for selection, description, directions in cases:
                 with self.subTest(selection=selection, description=description, directions=directions):
@@ -1765,14 +2205,21 @@ class GroupTest(unittest.TestCase):
                     result = self.wait(app.enqueue(self.room, request)["id"])[-1]
                     base, path, body = calls[0]
                     self.assertEqual((base, path), (conf["chat_url"], "/chat/completions"))
+                    self.assertNotIn("max_tokens", body)
                     system, source = [m["content"] for m in body["messages"]]
                     self.assertIn(conf["image_system"], system)
-                    self.assertIn("港は夜明けだ", source)
+                    self.assertIn(engine.SCENE_RULE, system)
+                    chronology = ["紺のコートに着替えた", "港は夜明けだ", "ランタンを澪に渡した", "澪がランタンを掲げる"]
+                    positions = [source.index(event) for event in chronology]
+                    self.assertEqual(positions, sorted(positions))
                     self.assertIn("<Picture 1> = " + profile["name"], source)
                     self.assertIn("澪がランタンを掲げる。 [/地の文]", source)
                     if selection:
-                        self.assertIn("描きたい場面として選ばれた会話：\n澪：見て。", source)
+                        excerpt = source.split("描きたい場面として選ばれた会話：\n", 1)[1]
+                        self.assertTrue(excerpt.startswith("ユーザー：港は夜明けだ。\n澪：見て。" if dawn in selection else "澪：見て。"))
                         self.assertNotIn("列車", source)
+                    else:
+                        self.assertIn("列車", source)
                     if description:
                         self.assertIn(description, source)
                     self.assertEqual("この画像への追加指示：" in source, bool(directions))
@@ -1786,6 +2233,23 @@ class GroupTest(unittest.TestCase):
                     self.assertEqual(result["meta"]["prompt"].startswith(prompt), bool(directions))
                     self.assertNotIn("この画像への追加指示", result["meta"]["prompt"])
                     self.assertEqual(graph["ref_1"]["inputs"]["image"], "ref.png")
+
+    def test_image_of_finished_group_reply_includes_pending_user_turn(self):
+        with app.database() as db:
+            db.preferences["image_engine"] = "anima"
+            earlier = app.insert_message(db, self.room, "assistant", "text", "「駅に着いた」", meta={"speaker":"澪"})
+            app.insert_message(db, self.room, "user", "text", "未回答の発言", "failed")
+            user = app.insert_message(db, self.room, "user", "text", "青い傘を差し出す", "pending")
+            first = app.insert_message(db, self.room, "assistant", "text", "「ありがとう」",
+                                       meta={"speaker":"澪", "reply_to":user})
+            app.insert_message(db, self.room, "assistant", "text", "これから書く台詞", "streaming",
+                               meta={"speaker":"カイ", "reply_to":user})
+        with patch.object(engine, "draw", return_value=(b"\x89PNG\r\n\x1a\n", "station")) as draw:
+            for source in (earlier, first):
+                self.wait(app.enqueue(self.room, {"kind":"request", "scene_message_ids":[source]})["id"])
+        old_history, current_history = [call.args[2] for call in draw.call_args_list]
+        self.assertEqual(old_history, [("assistant", "澪：「駅に着いた」")])
+        self.assertEqual(current_history, old_history + [("user", "青い傘を差し出す"), ("assistant", "澪：「ありがとう」")])
 
     def test_image_and_chat_can_finish_and_rewind_independently(self):
         with app.database() as db:
@@ -1874,25 +2338,111 @@ class GroupTest(unittest.TestCase):
             self.assertNotIn("水彩画風", json.dumps(history, ensure_ascii=False))
 
     def test_image_compiler_failure_stops_before_comfy(self):
-        with patch.object(engine, "generate_text", side_effect=engine.EngineError("モデル未接続")), \
+        with patch.object(engine, "request", side_effect=engine.EngineError("モデル未接続")) as model, \
                 patch.object(engine, "upload_ref") as upload, patch.object(engine, "run") as submit:
             with self.assertRaisesRegex(engine.EngineError, "画像プロンプト.*モデル未接続"):
                 engine.draw(settings.defaults(), {**self.profiles, "reference": "a" * 64}, [], "星空", "square")
+        model.assert_called_once()
         upload.assert_not_called()
         submit.assert_not_called()
+
+    def test_image_prompt_output_budget_on_each_backend_including_rewrite(self):
+        source, prompt = "夕方の港", "A quiet harbor at sunset."
+        directions = "夕暮れを描く"
+        draft = json.dumps({"prompt": "A quiet harbor at sunset instead of a busy port."})
+        texts = [prompt, draft, json.dumps({"prompt": prompt})]
+        for provider in ("abyss", "compatible", "ollama", "comfy"):
+            with self.subTest(provider=provider):
+                conf = {**settings.defaults(), "provider": provider, "model": "writer"}
+                if provider == "comfy":
+                    node_info = {"input": {"required": {"max_length": ["INT", {"max": 98765}]}}}
+                    responses = [{"TextGenerateV2": node_info}] * len(texts)
+                elif provider == "ollama":
+                    responses = [{"message": {"content": text}, "done": True, "done_reason": "stop"} for text in texts]
+                else:
+                    responses = [{"choices": [{"message": {"content": text}, "finish_reason": "stop"}]} for text in texts]
+                with patch.object(engine, "request", side_effect=responses) as request, \
+                        patch.object(engine, "run", side_effect=[{"3": {"text": [text]}} for text in texts]) as run:
+                    self.assertEqual(engine.compose_image_prompt(conf, "Write in English.", source, ""), prompt)
+                    self.assertEqual(engine.compose_image_prompt(conf, "Write in English.", source, directions), prompt)
+                self.assertEqual(request.call_count, 3)
+                if provider == "comfy":
+                    self.assertTrue(all(call.args[1] == "/object_info/TextGenerateV2" for call in request.call_args_list))
+                    self.assertEqual([call.args[1]["2"]["inputs"]["max_length"] for call in run.call_args_list], [98765] * 3)
+                else:
+                    for call in request.call_args_list:
+                        body = call.args[2]
+                        self.assertNotIn("max_tokens", body)
+                        self.assertNotIn("max_completion_tokens", body)
+                        self.assertNotIn("num_predict", body.get("options", {}))
+
+    def test_image_prompt_retries_empty_final_content_without_reusing_reasoning(self):
+        prompt, thinking = "A watercolor harbor at sunset.", "private analysis, not a finished prompt"
+        empty = {"choices": [{"message": {"content": None, "reasoning_content": thinking}, "finish_reason": "length"}]}
+        for directions in ("", "水彩で描いて"):
+            with self.subTest(directions=directions):
+                content = json.dumps({"prompt": prompt}) if directions else prompt
+                success = {"choices": [{"message": {"content": content, "reasoning_content": thinking}, "finish_reason": "stop"}]}
+                with patch.object(engine, "request", side_effect=[empty, success]) as request:
+                    result = engine.compose_image_prompt(settings.defaults(), "Write in English.", "夕方の港", directions)
+                self.assertEqual(result, prompt)
+                self.assertEqual(request.call_count, 2)
+                retry = request.call_args.args[2]
+                self.assertNotIn("max_tokens", retry)
+                self.assertIn("夕方の港", str(retry["messages"]))
+                if directions:
+                    self.assertIn(directions, str(retry["messages"]))
+                self.assertNotIn(thinking, str(retry))
+
+    def test_image_prompt_explains_repeated_empty_content_before_rendering(self):
+        conf = {**settings.defaults(), "image_engine": "anima"}
+        details = []
+        for finish, thinking, expected in (("length", "nonpublic thought", "上限|トークン"),
+                                           ("stop", "nonpublic thought", "思考|推論"),
+                                           ("stop", "", "空|本文|返答|テキスト")):
+            with self.subTest(finish=finish, thinking=bool(thinking)):
+                response = {"choices": [{"message": {"content": " ", "reasoning_content": thinking}, "finish_reason": finish}]}
+                with patch.object(engine, "request", return_value=response) as request, patch.object(engine, "render_image") as render:
+                    with self.assertRaisesRegex(engine.EngineError, expected) as caught:
+                        engine.draw(conf, self.profiles, [], "夕方の港", "square")
+                self.assertEqual(request.call_count, 2)
+                render.assert_not_called()
+                details.append(str(caught.exception))
+                self.assertNotIn("nonpublic thought", details[-1])
+        self.assertEqual(len(set(details)), 3)
+
+    def test_image_prompt_reads_visible_text_blocks(self):
+        blocks = [{"type": "text", "text": "A quiet harbor "}, {"type": "text", "text": "at sunset."}]
+        message = {"role": "assistant", "content": blocks, "reasoning_content": "private analysis"}
+        with patch.object(engine, "request", return_value={"choices": [{"message": message, "finish_reason": "stop"}]}) as request:
+            result = engine.compose_image_prompt(settings.defaults(), "Write in English.", "夕方の港", "")
+        self.assertEqual(" ".join(result.split()), "A quiet harbor at sunset.")
+        request.assert_called_once()
+
+    def test_image_prompt_does_not_retry_missing_choices_refusals_or_tool_calls(self):
+        for label, response in (
+            ("choices", {"choices": []}),
+            ("filter", {"choices": [{"message": {"content": None}, "finish_reason": "content_filter"}]}),
+            ("refusal", {"choices": [{"message": {"content": None, "refusal": "Refused"}, "finish_reason": "stop"}]}),
+            ("tools", {"choices": [{"message": {"content": None, "tool_calls": [{"type": "function"}]}, "finish_reason": "tool_calls"}]}),
+        ):
+            with self.subTest(label=label), patch.object(engine, "request", return_value=response) as request:
+                with self.assertRaises(engine.EngineError):
+                    engine.compose_image_prompt(settings.defaults(), "Write in English.", "夕方の港", "")
+                request.assert_called_once()
 
     def test_image_directions_retry_preserves_request_and_discards_echo(self):
         source = "場面の説明：昼の港"
         directions = "夜の森で描いて"
         answer = '{"prompt":"A forest at night."}\n場面の説明：昼の港'
         with patch.object(engine, "generate_text", side_effect=["{}", answer]) as model:
-            prompt = engine.compose_image_prompt(settings.defaults(), "Write in English.", source, directions, 512)
+            prompt = engine.compose_image_prompt(settings.defaults(), "Write in English.", source, directions)
         self.assertEqual(prompt, "A forest at night.")
         self.assertEqual(model.call_count, 2)
         self.assertIn(directions, model.call_args.args[1][-1][1])
         draft = '{"prompt":"In a forest at night instead of the sunny harbor."}'
         with patch.object(engine, "generate_text", side_effect=[draft, answer]) as model:
-            self.assertEqual(engine.compose_image_prompt(settings.defaults(), "", source, directions, 512), prompt)
+            self.assertEqual(engine.compose_image_prompt(settings.defaults(), "", source, directions), prompt)
             revision = json.loads(model.call_args.args[1][-1][1])
             self.assertEqual(revision, {"directions":directions, "draft":json.loads(draft)["prompt"]})
         with patch.object(engine, "generate_text", return_value="{}"), patch.object(engine, "render_image") as render:

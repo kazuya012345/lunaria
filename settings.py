@@ -7,6 +7,7 @@ import engine
 from persona import ANIMA_DIRECTOR, DEFAULT_SYSTEM, MINIMAX_DIRECTOR, MOSS_DIRECTOR, SUGGEST_SYSTEM
 
 EFFORT_LEVELS = ("server", "none", "low", "medium", "high")
+OLD_STORY_PROMPT_HASH = "a821add87bf6558302e58e19fd718c4681fe94a0f07d1f0376fba2dadbe09da1"
 
 
 def defaults():
