@@ -22,6 +22,12 @@ import profile_import
 from persona import NARRATION
 
 
+def sample_png():
+    output = io.BytesIO()
+    Image.new("RGB", (8, 8)).save(output, "PNG")
+    return output.getvalue()
+
+
 def group_answer(*replies):
     plan = [entry if isinstance(entry, dict) else {"speaker": entry} for entry, _ in replies]
     return json.dumps(plan, ensure_ascii=False) + "\n" + "\n".join(text + "\n[/reply]" for _, text in replies)
@@ -44,10 +50,11 @@ class GroupTest(unittest.TestCase):
 
     def wait(self, mid, status="done"):
         for _ in range(300):
-            with app.database() as db:
+            with app.database(write=False) as db:
                 turns = app.entries(db, self.room)
+                deleting = bool(db.deleted_images)
             m = next(x for x in turns if x["id"] == mid)
-            if m["status"] != "pending":
+            if m["status"] != "pending" and not (deleting and m["meta"].get("replaces_image")):
                 self.assertEqual(m["status"], status, m["detail"])
                 return turns
             time.sleep(0.02)
@@ -605,6 +612,70 @@ class GroupTest(unittest.TestCase):
         self.assertEqual([[m["role"] for m in snapshot] for snapshot in seen], [["user"], ["user"]])
         self.assertEqual(seen[-1][0]["meta"]["auto_retry"], 1)
         self.assertEqual([m["content"] for m in rows], ["誰か答えて", "表示される本文"])
+
+    def test_rejected_stream_discards_completed_speakers_and_manual_retry_calls_model(self):
+        profile = app.profile_from({**self.profiles, "affinity": {"mode": "auto", "initial": 40, "rules": {}},
+                                    "parameters": [{"name": "警戒心", "initial": 60, "meaning": "警戒する度合い"}]})
+        judge = {"speaker": 1, "delta": 3, "reason": "親切", "actions": [],
+                 "parameters": {"警戒心": {"value": 45, "reason": "信頼"}}}
+        rejected = group_answer((judge, "破棄する本文")) + "\n"
+        for retries in (5, 0):
+            with self.subTest(retries=retries), app.database() as db:
+                db.preferences.update(provider="compatible", chat_decode_retries=retries)
+                self.room = app.create_room(db, profile, "stars")
+            path = "/api/rooms/" + self.room
+            initial = self.api("GET", path)[1]
+
+            def model(base, endpoint, body, **kwargs):
+                frames = [{"choices": [{"delta": {"content": rejected}}]},
+                          {"choices": [{"delta": {}, "finish_reason": "content_filter"}]}]
+                response = io.BytesIO("".join("data: " + json.dumps(f) + "\n\n" for f in frames).encode())
+                response.headers = Message()
+                return kwargs["reader"](response)
+
+            with patch.object(engine, "request", side_effect=model) as request:
+                mid = app.enqueue(self.room, {"kind": "text", "content": "聞こえる？"})["id"]
+                failed = self.wait(mid, "failed")
+            request.assert_called_once()
+            self.assertEqual([m["role"] for m in failed], ["user"])
+            self.assertIn("フィルター", failed[0]["detail"])
+            self.assertNotIn("group_speakers", failed[0]["meta"])
+            room = self.api("GET", path)[1]
+            self.assertEqual(room["scores"], initial["scores"])
+            self.assertEqual(room["parameter_values"], initial["parameter_values"])
+            with patch.object(engine, "generate_text", return_value=group_answer((2, "聞こえたよ。"))) as retry:
+                turns = self.wait(app.enqueue(self.room, {"retry": mid})["id"])
+            retry.assert_called_once()
+            self.assertEqual([m["content"] for m in turns], ["聞こえる？", "聞こえたよ。"])
+
+    def test_bad_content_in_middle_of_stream_retries_without_showing_fragments(self):
+        for provider in ("compatible", "ollama"):
+            with self.subTest(provider=provider), app.database() as db:
+                db.preferences.update(provider=provider, chat_decode_retries=1)
+                self.room = app.create_room(db, self.profiles, "stars")
+            calls = []
+
+            def model(base, endpoint, body, **kwargs):
+                calls.append(self.api("GET", "/api/rooms/" + self.room)[1]["messages"])
+                parts = ["前半", {"text": "読めない"}, "後半"] if len(calls) == 1 else ["正しい返信"]
+                chunks = [None, '[{"speaker":1}]\n', *parts, "\n[/reply]\n"]
+                if provider == "ollama":
+                    events = [{"message": {"content": part}, "done": False} for part in chunks]
+                    events.append({"done": True, "done_reason": "stop"})
+                    raw = "".join(json.dumps(e) + "\n" for e in events)
+                else:
+                    events = [{"choices": [{"delta": {"content": part}}]} for part in chunks]
+                    events.append({"choices": [], "usage": {"completion_tokens": 12}})
+                    raw = "".join("data: " + json.dumps(e) + "\n\n" for e in events) + "data: [DONE]\n\n"
+                response = io.BytesIO(raw.encode())
+                response.headers = Message()
+                return kwargs["reader"](response)
+
+            with patch.object(engine, "request", side_effect=model):
+                mid = app.enqueue(self.room, {"kind": "text", "content": "話して"})["id"]
+                turns = self.wait(mid)
+            self.assertEqual([[m["role"] for m in snapshot] for snapshot in calls], [["user"], ["user"]])
+            self.assertEqual([m["content"] for m in turns], ["話して", "正しい返信"])
 
     def test_auto_retry_setting_and_response_error_classification(self):
         route = "/api/settings"
@@ -1230,7 +1301,7 @@ class GroupTest(unittest.TestCase):
                        for delta in chunks)
         wire += ('data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
                  'data: {"choices":[],"usage":{"completion_tokens":12}}\n\ndata: [DONE]\n\n')
-        with patch.object(engine, "build_opener") as opener:
+        with patch.object(engine, "build_opener") as opener, patch("model_log.os", wraps=os) as log_os:
             opener.return_value.open.return_value = response(wire, "text/event-stream")
             mid = app.enqueue(self.room, {"kind": "text", "content": "港の様子を教えて"})["id"]
             failed = self.wait(mid, "failed")
@@ -1244,7 +1315,10 @@ class GroupTest(unittest.TestCase):
             self.assertIn(expected, text)
         self.assertNotIn(key, text)
         self.assertNotIn("Authorization", text)
-        self.assertEqual(first.stat().st_mode & 0o777, 0o600)
+        log_os.open.assert_called_once()
+        self.assertEqual(log_os.open.call_args.args[2], 0o600)
+        if os.name == "posix":  # Windows stat does not expose Unix permission bits.
+            self.assertEqual(first.stat().st_mode & 0o777, 0o600)
 
         answer = group_answer((1, "海が見えるよ。"))
         raw = json.dumps({"choices": [{"message": {"content": answer}, "finish_reason": "stop"}],
@@ -1341,6 +1415,7 @@ class GroupTest(unittest.TestCase):
                     finally:
                         ended.set()
                 with client, peer, patch("http.client.HTTPConnection.connect", lambda conn: setattr(conn, "sock", client)):
+                    client.settimeout(5)
                     peer.settimeout(3)
                     thread = threading.Thread(target=worker, daemon=True)
                     thread.start()
@@ -1350,6 +1425,7 @@ class GroupTest(unittest.TestCase):
                             peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
                                          b'data: {"choices":[{"delta":{"content":"text"}}]}\n\n')
                             self.assertTrue(chars.wait(2))
+                        time.sleep(0.15)  # Allow the worker to block on the next read.
                         generation.cancel("wire-test")
                         self.assertTrue(ended.wait(2))
                         self.assertEqual(len(exceptions), 1)
@@ -1358,6 +1434,27 @@ class GroupTest(unittest.TestCase):
                     finally:
                         peer.close()
                         thread.join(3)
+
+    def test_cancellable_connection_preserves_waits_and_read_timeout(self):
+        for delayed in (True, False):
+            client, peer = socket.socketpair()
+            with self.subTest(delayed=delayed), client, peer, generation.active("slow"), \
+                    patch("http.client.HTTPConnection.connect", lambda conn: setattr(conn, "sock", client)):
+                client.settimeout(2 if delayed else 0.25)
+                if delayed:
+                    def send():
+                        peer.recv(4096)
+                        time.sleep(0.25)
+                        peer.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{")
+                        time.sleep(0.15)
+                        peer.sendall(b"}")
+                    worker = threading.Thread(target=send, daemon=True)
+                    worker.start()
+                    self.assertEqual(engine.request("http://127.0.0.1", "/test", timeout=2), {})
+                    worker.join(2)
+                else:
+                    with self.assertRaises(engine.EngineTimeout):
+                        engine.request("http://127.0.0.1", "/test", timeout=0.25)
 
     def test_undo_restores_learned_order_and_works_in_fork_and_old_chats(self):
         cfg = {"mode": "auto", "initial": 40, "rules": {}}
@@ -1414,11 +1511,12 @@ class GroupTest(unittest.TestCase):
 
     def test_model_log_includes_http_error_and_malformed_json(self):
         self.api("PUT", "/api/settings", {"log_mode": True})
+        error_body = io.BytesIO(b'{"detail":"bad request"}')
         with patch.object(engine, "build_opener") as opener:
-            opener.return_value.open.side_effect = engine.HTTPError("http://localhost/test", 422, "invalid", {},
-                                                                    io.BytesIO(b'{"detail":"bad request"}'))
+            opener.return_value.open.side_effect = engine.HTTPError("http://localhost/test", 422, "invalid", {}, error_body)
             mid = app.enqueue(self.room, {"kind": "text", "content": "こんにちは"})["id"]
             self.wait(mid, "failed")
+        self.assertTrue(error_body.closed)
         first, = (app.DATA / "logs").glob("*.log")
         self.assertIn('{"detail":"bad request"}', first.read_text())
         self.assertIn("HTTP 422", first.read_text())
@@ -2133,6 +2231,60 @@ class GroupTest(unittest.TestCase):
                     self.assertEqual(graph["positive"]["inputs"]["clip"], ["lora",1] if lora else ["clip",0])
             upload.assert_not_called()
 
+    def test_regeneration_validates_png_before_replacing_and_prunes_only_obsolete_failures(self):
+        with app.database() as db:
+            db.preferences["image_engine"] = "anima"
+        png = sample_png()
+        with patch.object(engine, "draw", return_value=(png, "harbor")):
+            for name in ("港", "空"):
+                turns = self.wait(app.enqueue(self.room, {"kind": "request", "content": name})["id"])
+        original, other = [m for m in turns if m["kind"] == "image"]
+        original_file = app.DATA / original["meta"]["url"].lstrip("/")
+        gallery = self.api("GET", "/api/gallery")[1]
+        damaged = png[:-13] + bytes([png[-13] ^ 1]) + png[-12:]
+        for bad, image in ((png[:40], original), (damaged, original), (png[:-1], other)):
+            with patch.object(engine, "render_scene_image", return_value=(bad, "broken")):
+                mid = app.enqueue(self.room, {"regenerate": image["id"]})["id"]
+                failed = self.wait(mid, "failed")
+            self.assertIn("PNG", failed[-1]["detail"])
+            self.assertIn(original, failed)
+            self.assertEqual(original_file.read_bytes(), png)
+            self.assertFalse((app.DATA / "images" / (mid + ".png")).exists())
+            self.assertEqual(self.api("GET", "/api/gallery")[1], gallery)
+        with patch.object(engine, "render_scene_image", return_value=(png, "new")):
+            turns = self.wait(app.enqueue(self.room, {"regenerate": original["id"]})["id"])
+        self.assertEqual([m["id"] for m in turns if m["status"] == "failed"], [mid])
+        self.assertEqual([m["meta"]["prompt"] for m in turns if m["kind"] == "image"], ["harbor", "new"])
+        self.assertNotIn(original, turns)
+        self.assertFalse(original_file.exists())
+
+    def test_prompt_remake_preserves_original_history_scene_and_directions_across_regeneration(self):
+        with app.database() as db:
+            db.preferences["image_engine"] = "anima"
+            app.insert_message(db, self.room, "user", "text", "赤いマフラーを巻く")
+            scene = app.insert_message(db, self.room, "assistant", "text", "海辺に着いた。")
+        path = "/api/rooms/" + self.room + "/image-prompt"
+        with patch.object(engine, "draw", return_value=(sample_png(), "sea")):
+            manual = self.wait(app.enqueue(self.room, {"kind": "request", "content": "海",
+                                                       "directions": "水彩画で"})["id"])[-1]
+            selected = self.wait(app.enqueue(self.room, {"kind": "request", "scene_message_ids": [scene],
+                                                         "directions": "夕焼けに"})["id"])[-1]
+        with app.database() as db:
+            app.insert_message(db, self.room, "user", "text", "翌日、山へ出かけた。")
+        with patch.object(engine, "render_scene_image", return_value=(sample_png(), "edited")):
+            edited = self.wait(app.enqueue(self.room, {"regenerate": selected["id"], "prompt": "edited"})["id"])[-1]
+        for image, directions in ((manual, "水彩画で"), (edited, "夕焼けに")):
+            with patch.object(engine, "compose_image_prompt", return_value="new") as compose:
+                code, result = self.api("POST", path, {"image": image["id"], "prompt": ""})
+                self.assertEqual((code, result["prompt"]), (200, "new"))
+                source, instruction = compose.call_args.args[2:]
+                self.assertIn("赤いマフラー", source)
+                self.assertIn("海辺に着いた", source)
+                self.assertNotIn("翌日", source)
+                self.assertEqual("描きたい場面として選ばれた会話" in source, image != manual)
+                self.assertNotIn("追加の演出指定", source)
+                self.assertEqual(instruction, directions)
+
     def test_regenerate_uses_saved_image_prompt_without_rewriting_it(self):
         path = "/api/rooms/" + self.room + "/messages"
         prompt = "Travelers in sunlight.\ninkwork"
@@ -2140,26 +2292,29 @@ class GroupTest(unittest.TestCase):
         with app.database() as db:
             db.preferences.update(image_engine="anima", anima_lora_enabled=True,
                                   anima_lora="ink.safetensors", anima_trigger="inkwork")
+            app.insert_message(db, self.room, "user", "text", "霧が出た。")
             original = app.insert_message(db, self.room, "user", "request", "港の二人", meta={"size": "wide"})
             image = app.insert_message(db, self.room, "assistant", "image", "港の二人",
                                        meta={"reply_to": original, "prompt": prompt, "image_engine": "anima",
                                              "url": "/images/" + original + ".png", "references": []})
+            app.insert_message(db, self.room, "user", "text", "霧が晴れた。")
             fork_id = "a" * 32
             app.fork_room(db, self.room, fork_id)
         output = {"save": {"images": [{"filename": "anima.png", "subfolder": "", "type": "output"}]}}
-        buffer = io.BytesIO()
-        Image.new("RGB", (8, 8)).save(buffer, "PNG")
+        png = sample_png()
         original_file = app.DATA / "images" / (original + ".png")
-        original_file.write_bytes(buffer.getvalue())
+        original_file.write_bytes(png)
         with patch.object(engine, "generate_text", return_value=edited_prompt) as rewrite, patch.object(engine, "run") as render:
             code, preview = self.api("POST", "/api/rooms/" + self.room + "/image-prompt",
                                      {"image": image, "prompt": "Watercolor draft"})
             self.assertEqual((code, preview["prompt"]), (200, edited_prompt))
             self.assertIn("Watercolor draft", rewrite.call_args.args[1][-1][1])
+            self.assertIn("霧が出た", rewrite.call_args.args[1][-1][1])
+            self.assertNotIn("霧が晴れた", rewrite.call_args.args[1][-1][1])
             render.assert_not_called()
         with patch.object(engine, "generate_text") as writer, \
                 patch.object(engine, "run", side_effect=[engine.EngineError("offline"), output, output]) as run, \
-                patch.object(engine, "request", return_value=buffer.getvalue()):
+                patch.object(engine, "request", return_value=png):
             status, job = self.api("POST", path, {"regenerate": image})
             self.assertEqual(status, 202)
             failed = self.wait(job["id"], "failed")
@@ -2176,12 +2331,7 @@ class GroupTest(unittest.TestCase):
             self.assertEqual(status, 202)
             turns = self.wait(edited_job["id"])
             self.assertEqual(turns[-1]["meta"]["prompt"], edited_prompt)
-            self.assertEqual([turn["kind"] for turn in turns], ["request", "image"])
-            for _ in range(100):
-                with app.database(write=False) as db:
-                    if not db.deleted_images:
-                        break
-                time.sleep(0.01)
+            self.assertEqual([turn["kind"] for turn in turns], ["text", "text", "request", "image"])
             self.assertFalse((app.DATA / "images" / (job["id"] + ".png")).exists())
             self.assertEqual(run.call_count, 3)
             for call, expected in zip(run.call_args_list, (prompt, prompt, edited_prompt)):
@@ -2207,7 +2357,7 @@ class GroupTest(unittest.TestCase):
             removed = scene("assistant", speaker_id="f"*32)
         base = {"kind":"request", "content":"夕暮れの人物"}
         all_refs = engine.image_refs(profile)
-        png = b"\x89PNG\r\n\x1a\n"
+        png = sample_png()
         with patch.object(engine, "generate_text", return_value="A portrait in the rain.") as writer, \
                 patch.object(engine, "upload_ref", return_value="subject.png") as upload, \
                 patch.object(engine, "render_image", side_effect=lambda conf, prompt, *args, **kw: (png, prompt)):
@@ -2296,7 +2446,7 @@ class GroupTest(unittest.TestCase):
             if path == "/history/test":
                 return {"test": {"outputs": {"9": {"images": [image]}}}}
             if path.startswith("/view?"):
-                return b"\x89PNG\r\n\x1a\n"
+                return sample_png()
             self.fail(path)
         with patch.object(engine, "request", side_effect=service), patch.object(engine, "upload_ref", return_value="ref.png"):
             cases = [([scene], "", ""), ([scene, dawn], "手元を大きく", ""), ([scene], "", "木版画風"),
@@ -2347,7 +2497,7 @@ class GroupTest(unittest.TestCase):
                                        meta={"speaker":"澪", "reply_to":user})
             app.insert_message(db, self.room, "assistant", "text", "これから書く台詞", "streaming",
                                meta={"speaker":"カイ", "reply_to":user})
-        with patch.object(engine, "draw", return_value=(b"\x89PNG\r\n\x1a\n", "station")) as draw:
+        with patch.object(engine, "draw", return_value=(sample_png(), "station")) as draw:
             for source in (earlier, first):
                 self.wait(app.enqueue(self.room, {"kind":"request", "scene_message_ids":[source]})["id"])
         old_history, current_history = [call.args[2] for call in draw.call_args_list]
@@ -2366,7 +2516,7 @@ class GroupTest(unittest.TestCase):
             drawing.set()
             self.assertTrue(release_image.wait(5))
             self.assertIn("灯台", kwargs["scene"][0][1])
-            return b"\x89PNG\r\n\x1a\n", "Lighthouse"
+            return sample_png(), "Lighthouse"
 
         def reply(*args, **kwargs):
             replying.set()
@@ -2412,7 +2562,7 @@ class GroupTest(unittest.TestCase):
             app.insert_message(db, self.room, "assistant", "text", "夕方の駅")
             source = app.insert_message(db, self.room, "user", "text", "駅の時計を見る。")
         path = "/api/rooms/" + self.room
-        with patch.object(engine, "draw", side_effect=[engine.EngineError("offline"), (b"\x89PNG\r\n\x1a\n", "clock")]) as draw:
+        with patch.object(engine, "draw", side_effect=[engine.EngineError("offline"), (sample_png(), "clock")]) as draw:
             image = app.enqueue(self.room, {"kind": "request", "scene_message_ids": [source]})["id"]
             self.wait(image, "failed")
             self.assertEqual(self.api("POST", path + "/undo", {"message": source})[0], 200)
@@ -2431,7 +2581,7 @@ class GroupTest(unittest.TestCase):
         path = "/api/rooms/" + self.room + "/messages"
         base = {"kind": "request", "content": "港の夕暮れ"}
         self.assertEqual(self.api("POST", path, {**base, "directions": "字" * 4001})[0], 400)
-        success = (b"\x89PNG\r\n\x1a\n", "A harbor at dusk.")
+        success = (sample_png(), "A harbor at dusk.")
         with patch.object(engine, "draw", side_effect=[engine.EngineError("未接続"), success, success]) as draw:
             first = app.enqueue(self.room, {**base, "directions": " 水彩画風 "})
             self.wait(first["id"], "failed")

@@ -497,8 +497,12 @@ function schedule() {
                 return;
             if (!tail.length)
                 return await refreshRoomSelection(ver);
-            if (tail.some(m => m.status === 'done' && m.meta.replaces_image &&
-                    messages.some(old => old.id === m.meta.replaces_image))) {
+            const replacedImage = tail.some(m => m.status === 'done' && m.meta.replaces_image &&
+                messages.some(old => old.id === m.meta.replaces_image));
+            // A late provider rejection can roll back scores already shown during live streaming.
+            const failedChat = tail.some(m => m.kind !== 'request' && m.status === 'failed' &&
+                messages.some(old => old.id === m.id && old.status === 'pending'));
+            if (replacedImage || failedChat) {
                 const updated = await api('/api/rooms/' + rid);
                 if (ver !== state.selecting || room !== state.room) return;
                 state.room = updated;

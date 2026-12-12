@@ -39,6 +39,10 @@ class EngineTimeout(EngineError):
     pass
 
 
+class ReplyInterrupted(EngineError):
+    """The provider stopped mid-reply without rejecting the completed speakers."""
+
+
 class ModelDecodeError(EngineError):
     """A model response could not be read as a chat reply."""
 
@@ -72,7 +76,8 @@ def request(base, path, body=None, *, timeout=15, binary=False, key="", service=
                 return reader(response)
             return response.read() if binary else json.load(response)
     except HTTPError as exc:
-        raw_error = exc.read() if transcript else exc.read(8000)
+        with exc:
+            raw_error = exc.read() if transcript else exc.read(8000)
         if transcript:
             transcript.section(f"生のエラー応答 HTTP {exc.code}")
             transcript.write(raw_error)
@@ -254,20 +259,31 @@ def parse_stream_events(response, ollama, on_text):
             if event.get("error"):
                 raise EngineError("会話モデルが返信の生成中にエラーを返しました。")
             if ollama:
-                part = event.get("message", {}).get("content")
                 finished = event.get("done") is True
+                delta = event.get("message")
                 if finished:
                     finish_reason = event.get("done_reason")
             else:
-                choices = event.get("choices") or []
+                choices = event["choices"]
+                if not isinstance(choices, list):
+                    raise ValueError
                 if not choices:
-                    continue
-                part = choices[0].get("delta", {}).get("content")
+                    continue  # Optional token-usage frame.
                 finish_reason = choices[0].get("finish_reason")
                 finished = finish_reason is not None
+                delta = choices[0].get("delta")
+            if finished and delta is None:
+                delta = {}  # Some providers send only a finish reason.
+            if delta.get("refusal"):
+                raise EngineError("会話モデルが応答を拒否しました。")
+            if delta.get("tool_calls") or delta.get("function_call"):
+                raise EngineError("会話モデルがツール呼び出しを返しました。テキストで応答するモデル設定を確認してください。")
+            part = delta.get("content")
+            if part is not None and not isinstance(part, str):
+                raise ValueError
         except (ValueError, AttributeError, TypeError, KeyError, IndexError) as exc:
             raise ModelDecodeError("会話モデルのストリームを読み取れませんでした。") from exc
-        if isinstance(part, str) and part:
+        if part:
             text += part
             on_text(text)
         if finished:
@@ -281,7 +297,7 @@ def parse_stream_events(response, ollama, on_text):
                     response.log.section("終端通知の受信エラー", str(exc))
             break
     if not finished:
-        raise EngineError("返信の途中で会話モデルとの接続が終了しました。")
+        raise ReplyInterrupted("返信の途中で会話モデルとの接続が終了しました。")
     message = {"content": text}
     return {"message": message, "done_reason": finish_reason} if ollama else {"choices": [{"message": message, "finish_reason": finish_reason}]}
 
@@ -399,7 +415,7 @@ def generate_text(conf, messages, *, reasoning_effort=None, purpose="aux", on_te
     if stream and finish_reason == "length" and (on_finish is None or not text):
         if isinstance(text, str) and text.strip():
             on_text(text)  # JSON-only servers may not have delivered any partial text.
-        raise EngineError("会話モデルの出力上限に達し、返信が途中で終了しました。")
+        raise ReplyInterrupted("会話モデルの出力上限に達し、返信が途中で終了しました。")
     text = text.strip() if isinstance(text, str) else ""
     if not text:
         if finish_reason == "length":

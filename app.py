@@ -410,11 +410,11 @@ def entries(db, rid, starting_at=None):
     messages = []
     legacy_names = None
     for row in rows:
-        message = {**row, "meta": deepcopy(row["meta"])}
+        # Omit the private scene snapshot before copying potentially long histories.
+        public_meta = {k: v for k, v in row["meta"].items()
+                       if k not in ("_affinity_before", "_image_context", "_image_prompt")}
+        message = {**row, "meta": deepcopy(public_meta)}
         del message["seq"]
-        message["meta"].pop("_affinity_before", None)
-        message["meta"].pop("_image_context", None)
-        message["meta"].pop("_image_prompt", None)
         if message["kind"] == "text" and message["role"] == "assistant" and not message["meta"].get("narrator"):
             partial = message["status"] in ("streaming", "interrupted")
             speaker = message["meta"].get("speaker")
@@ -539,6 +539,7 @@ class ReplyWriter:
         self.reply_id = reply_id
         self.last_write = 0
         self.pending_text = ""
+        self.completed = False
         self.staged = staged
         self.cfg = person.get("affinity") or {}
         self.tracks_affinity = bool(self.cfg and self.cfg["mode"] != "off")
@@ -556,9 +557,10 @@ class ReplyWriter:
             cleaned = clean_reply(text, self.person["name"])
             if not cleaned.strip():
                 raise engine.ModelDecodeError("会話モデルの返信に本文がありません。もう一度お試しください。")
+            self.completed = True
             if self.staged is not None:
                 self.pending_text = ""
-                self.staged.append((self, text))
+                self.staged.append((self, cleaned))
                 return
             text = cleaned
         self.pending_text = text if status == "streaming" else ""
@@ -576,35 +578,61 @@ class ReplyWriter:
             return
         with database() as db:
             require_pending(db, self.rid, self.meta["reply_to"])
-            if status == "done" and (self.judgment is not None or self.parameters):
-                # A settings edit during generation takes effect on the next reply.
-                profile = db.rooms[self.rid]["profile"]
-                person = next((p for p in cast(profile) if p["id"] == self.person["id"]), None)
-                if person and self.parameters and profile.get("parameters") == self.parameters:
-                    if self.parameter_changes:
-                        self.meta["parameters"] = self.parameter_changes
-                    unchanged = [{"name": p["name"], "value": self.values[p["id"]]} for p in self.parameters
-                                 if p["id"] not in self.parameter_changes]
-                    if unchanged:
-                        self.meta["unchanged_parameters"] = unchanged
-                if person and self.judgment is not None and person.get("affinity") == self.cfg:
-                    written = {k: v for k, v in self.judgment["actions"].items() if k not in self.cfg["rules"]}
-                    replaced = [(i, k, v) for i, (k, v) in enumerate(self.learned.items()) if k in written]
-                    self.meta["_affinity_before"] = {"existed": self.existed, "initial": self.cfg["initial"],
-                                                     "written": list(written), "replaced": replaced}
-                    for action, minimum in written.items():
-                        self.learned.pop(action, None)
-                        self.learned[action] = minimum
-                    db.rooms[self.rid]["affinities"][self.person["id"]] = {
-                        "score": self.judgment["score"], "learned": deepcopy(self.learned)}
-                    self.meta["affinity"] = self.judgment
-            reply_id = self.reply_id
-            if reply_id is None:
-                reply_id = insert_message(db, self.rid, "assistant", "text", text, status, self.meta)
-            else:
-                db.message(self.rid, reply_id).update(content=text, status=status, meta=deepcopy(self.meta))
-        self.reply_id = reply_id
+            self.save(db, text, status)
         self.last_write = current
+
+    def save(self, db, text, status="done"):
+        if status == "done" and (self.judgment is not None or self.parameters):
+            # A settings edit during generation takes effect on the next reply.
+            profile = db.rooms[self.rid]["profile"]
+            person = next((p for p in cast(profile) if p["id"] == self.person["id"]), None)
+            if person and self.parameters and profile.get("parameters") == self.parameters:
+                if self.parameter_changes:
+                    self.meta["parameters"] = self.parameter_changes
+                unchanged = [{"name": p["name"], "value": self.values[p["id"]]} for p in self.parameters
+                             if p["id"] not in self.parameter_changes]
+                if unchanged:
+                    self.meta["unchanged_parameters"] = unchanged
+            if person and self.judgment is not None and person.get("affinity") == self.cfg:
+                written = {k: v for k, v in self.judgment["actions"].items() if k not in self.cfg["rules"]}
+                replaced = [(i, k, v) for i, (k, v) in enumerate(self.learned.items()) if k in written]
+                self.meta["_affinity_before"] = {"existed": self.existed, "initial": self.cfg["initial"],
+                                                 "written": list(written), "replaced": replaced}
+                for action, minimum in written.items():
+                    self.learned.pop(action, None)
+                    self.learned[action] = minimum
+                db.rooms[self.rid]["affinities"][self.person["id"]] = {
+                    "score": self.judgment["score"], "learned": deepcopy(self.learned)}
+                self.meta["affinity"] = self.judgment
+        if self.reply_id is None:
+            self.reply_id = insert_message(db, self.rid, "assistant", "text", text, status, self.meta)
+        else:
+            db.message(self.rid, self.reply_id).update(content=text, status=status, meta=deepcopy(self.meta))
+
+
+def save_replies(db, anchor, plan, staged):
+    if plan is not None:
+        anchor["meta"].setdefault("group_speakers", plan)
+    for writer, text in staged:
+        writer.save(db, text)
+
+
+def discard_live_replies(db, rid, mid, writers, interrupted):
+    # Live mode may have checkpointed text and completed earlier speakers before
+    # the provider rejected the response. Keep replies from prior attempts intact.
+    configs = {p["id"]: p.get("affinity") or {} for p in cast(db.rooms[rid]["profile"])}
+    rows = db.messages(rid)
+    for writer in writers.values():
+        if writer.reply_id is None:
+            continue
+        row = db.message(rid, writer.reply_id)
+        speaker = writer.person["id"]
+        if row["meta"].get("affinity") and speaker in configs:
+            restore_affinity(db, rid, db.message(rid, mid)["seq"], row["meta"], configs[speaker])
+        if speaker in interrupted:
+            row.update(interrupted[speaker])
+        else:
+            rows.remove(row)
 
 
 def write_turn(rid, mid, conf, profile, history, speakers, selection):
@@ -630,42 +658,25 @@ def write_turn(rid, mid, conf, profile, history, speakers, selection):
 
 def write_turn_attempt(rid, mid, conf, profile, history, speakers, selection, *, buffer_reply, retrying):
     if not speakers:
-        return  # All planned replies were saved before the previous attempt stopped.
+        return None, []  # All planned replies were saved before the previous attempt stopped.
     with database(write=False) as db:
         previous = db.rooms[rid]["affinities"]
         definitions = profile.get("parameters", [])
         values = parameters.current(db, rid, definitions, [p["id"] for _, p in speakers])
-        interrupted = {m["meta"].get("speaker_id"): m["id"] for m in db.messages(rid)
+        interrupted = {m["meta"].get("speaker_id"): m for m in db.messages(rid)
                        if m["status"] == "interrupted" and m["meta"].get("reply_to") == mid}
 
     staged = [] if buffer_reply else None
     plan = None
 
-    def save_plan(ids):
-        with database() as db:
-            require_pending(db, rid, mid)
-            db.message(rid, mid)["meta"].setdefault("group_speakers", list(ids))
-
     def remember_plan(ids):
         nonlocal plan
-        if buffer_reply:
-            plan = ids
-        else:
-            save_plan(ids)
+        plan = ids
 
-    writers = {number: ReplyWriter(rid, mid, person, previous.get(person["id"]), interrupted.get(person["id"]),
-                                   definitions, values.get(person["id"], {}), staged)
+    writers = {number: ReplyWriter(rid, mid, person, previous.get(person["id"]),
+                                   interrupted.get(person["id"], {}).get("id"), definitions,
+                                   values.get(person["id"], {}), staged)
                for number, person in speakers}
-
-    def commit_staged():
-        if not buffer_reply:
-            return
-        if plan is not None:
-            save_plan(plan)
-        for writer in writers.values():
-            writer.staged = None
-        for writer, text in staged:
-            writer.publish(text, "done")
 
     try:
         if profile.get("companions") or definitions:
@@ -677,14 +688,24 @@ def write_turn_attempt(rid, mid, conf, profile, history, speakers, selection, *,
             answer = engine.reply(conf, profile, history, writer.person, on_text=writer.publish, judgment=writer.judgment)
             writer.publish(answer, "done")
     except engine.EngineError as exc:
-        if retrying or (buffer_reply and isinstance(exc, engine.ModelDecodeError)):
-            raise
-        commit_staged()
-        for writer in writers.values():
-            if writer.pending_text:
-                writer.publish(writer.pending_text, "interrupted")
+        # A genuine interruption may be resumed only if a speaker is still missing.
+        # A rejected response must never look complete on a subsequent manual retry.
+        partial = not plan or sum(w.completed for w in writers.values()) < len(plan)
+        resumable = isinstance(exc, engine.ReplyInterrupted) or (
+            not buffer_reply and isinstance(exc, engine.ModelDecodeError))
+        if not retrying and partial and resumable:
+            with database() as db:
+                require_pending(db, rid, mid)
+                save_replies(db, db.message(rid, mid), plan, staged or [])
+                for writer in writers.values():
+                    if writer.pending_text:
+                        writer.save(db, writer.pending_text, "interrupted")
+        elif not buffer_reply:
+            with database() as db:
+                require_pending(db, rid, mid)
+                discard_live_replies(db, rid, mid, writers, interrupted)
         raise
-    commit_staged()
+    return plan, staged or []
 
 
 def process(rid, mid, conf, profile, history, kind, content, size, speakers, selection, scene, directions, image_refs=()):
@@ -697,7 +718,7 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
                 saved_prompt = db.message(rid, mid)["meta"].get("_image_prompt")
             image_meta = None
             if operation == "chat":
-                write_turn(rid, mid, conf, profile, history, speakers, selection)
+                plan, staged = write_turn(rid, mid, conf, profile, history, speakers, selection)
             else:
                 description = "" if scene and content == SELECTED_SCENE_CAPTION else content
                 if saved_prompt is not None:
@@ -705,8 +726,10 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
                 else:
                     image, prompt = engine.draw(conf, profile, history, description, size, scene=scene,
                                                 directions=directions, references=image_refs)
-                if not image.startswith(b"\x89PNG\r\n\x1a\n"):
-                    raise engine.EngineError("画像が PNG 形式ではありません。SaveImage ノードを確認してください。")
+                try:
+                    references.validate_generated_png(image)
+                except ValueError as exc:
+                    raise engine.EngineError(str(exc)) from exc
                 image_meta = {"url": "/images/" + mid + ".png", "reply_to": mid, "prompt": prompt,
                               "image_engine": conf["image_engine"], "references": image_refs, "size": size}
                 if conf["image_engine"] == "anima" and conf["anima_lora_enabled"]:
@@ -714,10 +737,9 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
             with database() as db:
                 require_pending(db, rid, mid)
                 anchor = db.message(rid, mid)
+                if operation == "chat":
+                    save_replies(db, anchor, plan, staged)
                 anchor["status"] = "done"
-                anchor["meta"].pop("directions", None)
-                anchor["meta"].pop("_image_context", None)
-                anchor["meta"].pop("_image_prompt", None)
                 # A speaker may have been removed since the failed attempt.
                 db.rooms[rid]["messages"] = [m for m in db.messages(rid) if not (
                     m["status"] == "interrupted" and m["meta"].get("reply_to") == mid)]
@@ -726,6 +748,12 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
                     replaced = db.message(rid, replaced_id) if replaced_id else None
                     if replaced_id and not replaced:
                         raise engine.EngineError("元の画像はすでに削除されています。")
+                    anchor["meta"].pop("_image_prompt", None)
+                    if replaced:
+                        parent = db.message(rid, replaced["meta"].get("reply_to"))
+                        anchor["meta"]["_image_context"] = image_context(db, rid, profile, replaced, parent)
+                    elif directions:
+                        anchor["meta"]["_image_context"]["directions"] = anchor["meta"].pop("directions")
                     path = DATA / "images" / (mid + ".png")
                     tmp = path.with_suffix(".tmp")
                     try:
@@ -738,10 +766,12 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
                     if replaced:
                         rows = db.messages(rid)
                         rows.remove(replaced)
-                        parent = db.message(rid, replaced["meta"].get("reply_to"))
                         if parent and parent["kind"] == "request" and not any(
                                 row["meta"].get("reply_to") == parent["id"] for row in rows):
                             rows.remove(parent)
+                        rows[:] = [m for m in rows if not (
+                            m["kind"] == "request" and m["status"] == "failed"
+                            and m["meta"].get("replaces_image") == replaced_id)]
                         mark_unused_images(db, [replaced["meta"].get("url")])
                 db.rooms[rid]["updated"] = now()
             if image_meta and replaced:
@@ -929,6 +959,18 @@ def scene_references(db, profile, rows, body, image_engine):
     return refs
 
 
+def image_context(db, rid, profile, image, parent):
+    meta = parent["meta"] if parent else {}
+    if "_image_context" in meta:
+        return meta["_image_context"]
+    # Older images lack a snapshot. Never let later messages change the scene.
+    rows = [m for m in db.messages(rid) if m["kind"] == "text" and m["status"] == "done"
+            and m["id"] in meta.get("scene_message_ids", [])]
+    before = rows[-1]["seq"] + 1 if rows else (parent or image)["seq"]
+    return {"history": recent_history(db, rid, profile, before),
+            "scene": [named_turn(m, profile) for m in rows], "directions": meta.get("directions", "")}
+
+
 def remake_image_prompt(rid, body):
     with database(write=False) as db:
         profile = room_record(db, rid)["profile"]
@@ -941,15 +983,18 @@ def remake_image_prompt(rid, body):
             raise Problem(400, "画像プロンプトを確認してください。")
         parent = db.message(rid, source.get("reply_to"))
         meta = parent["meta"] if parent else {}
-        scene = [named_turn(m, profile) for m in db.messages(rid)
-                 if m["kind"] == "text" and m["id"] in meta.get("scene_message_ids", [])]
+        context = image_context(db, rid, profile, image, parent)
+        description = (parent or image)["content"]
+        if description == SELECTED_SCENE_CAPTION:
+            description = "" if context["scene"] else image["content"]
         conf = get_settings(db)
         conf["image_engine"] = source.get("image_engine", meta.get("image_engine", conf["image_engine"]))
         key = "moss_references" if conf["image_engine"] == "moss" else "references"
         refs = source.get("references", meta.get(key, []))
     with model_log.operation(DATA, "image-prompt", conf, room=rid) as log:
         try:
-            return engine.scene_prompt(conf, profile, [], image["content"], scene, "", refs, draft=draft)
+            return engine.scene_prompt(conf, profile, context["history"], description, context["scene"],
+                                       context.get("directions", ""), refs, draft=draft)
         except engine.EngineError as exc:
             raise Problem(502, str(exc) + (log.hint if log else "")) from exc
 

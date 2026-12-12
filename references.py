@@ -1,4 +1,4 @@
-"""Normalize user-provided character portraits before storing or sending them."""
+"""Validate generated images and normalize user-provided character portraits."""
 import base64
 import binascii
 import hashlib
@@ -11,6 +11,19 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 ID = re.compile(r"[0-9a-f]{64}")
 MAX_BYTES = 12 * 1024 * 1024
+
+
+def validate_generated_png(raw):
+    # verify() checks chunk CRCs but stops at IEND and does not decode pixels.
+    try:
+        if not raw.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82"):
+            raise ValueError
+        with Image.open(io.BytesIO(raw), formats=("PNG",)) as image:
+            image.verify()
+        with Image.open(io.BytesIO(raw), formats=("PNG",)) as image:
+            image.load()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValueError("生成画像を PNG として読み取れません。SaveImage ノードを確認してください。") from exc
 
 
 def normalized_png(raw, *, preserve_alpha=False):

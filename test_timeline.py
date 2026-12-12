@@ -290,6 +290,37 @@ class TimelineTest(unittest.TestCase):
             .catch(e => document.body.textContent = 'TIMELINE FAIL ' + e.message);
         """)
 
+    def test_rejected_live_reply_refreshes_notebook_and_history(self):
+        self.run_timeline_check("""
+        async function check() {
+            const sent = {id:'turn', kind:'text', role:'user', status:'pending', content:'聞こえる？',
+                created:'2026-12-04T11:00:00Z', meta:{}};
+            const reply = {...sent, id:'reply', role:'assistant', status:'done', content:'破棄する本文',
+                meta:{speaker:'澪', speaker_id:'lead', reply_to:sent.id, affinity:{score:43, before:40}}};
+            const room = {id:'room', profile:{name:'澪'}, messages:[sent, reply],
+                scores:{lead:43}, parameter_values:{lead:{wary:45}}};
+            const failed = {...sent, status:'failed', detail:'応答が停止しました'};
+            state.selected = room.id;
+            state.room = room;
+            renderRoom();
+            renderMessages();
+            window.fetch = async path => {
+                if (path.endsWith('/progress/turn')) return {ok:true, json:async () => [failed]};
+                if (path.endsWith('/room')) return {ok:true, json:async () => ({...room, messages:[failed],
+                    scores:{lead:40}, parameter_values:{lead:{wary:60}}})};
+                throw Error(path);
+            };
+            schedule();
+            for (let i=0; i<80 && pending(); ++i) await new Promise(resolve => setTimeout(resolve, 20));
+            if (messageList.textContent.includes('破棄する本文') || !messageList.textContent.includes(failed.detail))
+                throw Error('rejected reply in timeline');
+            if (state.room.scores.lead !== 40 || state.room.parameter_values.lead.wary !== 60)
+                throw Error('stale notebook values');
+        }
+        check().then(() => document.body.textContent = 'TIMELINE PASS')
+            .catch(e => document.body.textContent = 'TIMELINE FAIL ' + e.message);
+        """)
+
     def test_generated_player_line_in_timeline_and_scene_picker(self):
         self.run_timeline_check(r"""
         async function check() {

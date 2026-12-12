@@ -277,7 +277,7 @@ class GroupStream:
     def finish_player_plan(self, *, turn_marker):
         """Bind explicit player blocks to the adjacent partner without creating a user turn."""
         if self.finish_reason == "length":
-            raise engine.EngineError("会話モデルの出力上限に達し、返信が途中で終了しました。")
+            raise engine.ReplyInterrupted("会話モデルの出力上限に達し、返信が途中で終了しました。")
         blocks = [block.strip() for block in re.split(r"(?m)^[ \t]*\[/reply\][ \t]*\r?$", "\n".join(self.lines))]
         if not blocks[-1]:
             blocks.pop()
@@ -319,7 +319,7 @@ class GroupStream:
 
     def finish_named(self, answer, *, comfy, turn_marker):
         if self.finish_reason == "length":
-            raise engine.EngineError("会話モデルの出力上限に達し、返信が途中で終了しました。")
+            raise engine.ReplyInterrupted("会話モデルの出力上限に達し、返信が途中で終了しました。")
         if self.finish_reason != "stop" and not (comfy and self.finish_reason is None):
             raise engine.ModelDecodeError("話者名付きの返信の完了を確認できませんでした。")
         source = [self.normalize_heading(line) for line in answer.strip().splitlines()]
@@ -415,7 +415,7 @@ class GroupStream:
                 self.line(END_REPLY)
         if not self.order or self.index != len(self.order):
             if self.finish_reason == "length":
-                raise engine.EngineError("会話モデルの出力上限に達し、返信が途中で終了しました。")
+                raise engine.ReplyInterrupted("会話モデルの出力上限に達し、返信が途中で終了しました。")
             raise engine.ModelDecodeError("複数人の返信が途中で終了しました。もう一度お試しください。")
 
 
