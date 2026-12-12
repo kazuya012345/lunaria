@@ -103,26 +103,26 @@ class GroupStream:
 
     def check_nested_heading(self, body):
         if self.body_heading(self.normalize_heading(body)):
-            raise engine.EngineError("同じ行に複数の話者名があります。返信を再試行してください。")
+            raise engine.ModelDecodeError("同じ行に複数の話者名があります。返信を再試行してください。")
 
     def read_plan(self, plan, *, named=False):
         if not isinstance(plan, list) or not plan:
-            raise engine.EngineError("話者一覧に返事をする会話相手がいません。")
+            raise engine.ModelDecodeError("話者一覧に返事をする会話相手がいません。")
         order = [self.speaker_number(item) for item in plan]
         for number in order:
             if number not in self.writers:
                 allowed = "、".join(writer.person["name"] for writer in self.writers.values())
                 if number is not None and 1 <= number <= len(self.cast_names):
-                    raise engine.EngineError(f"今回返信できるのは「{allowed}」です。モデルが宛先外の「{self.cast_names[number - 1]}」を"
+                    raise engine.ModelDecodeError(f"今回返信できるのは「{allowed}」です。モデルが宛先外の「{self.cast_names[number - 1]}」を"
                                              "話者に指定しました。返信を再試行してください。")
-                raise engine.EngineError(f"モデルの話者一覧に人物を特定できない指定があります。今回返信できるのは「{allowed}」です。"
+                raise engine.ModelDecodeError(f"モデルの話者一覧に人物を特定できない指定があります。今回返信できるのは「{allowed}」です。"
                                          "返信を再試行してください。")
         if len(set(order)) != len(order):
-            raise engine.EngineError("話者一覧に同じ会話相手が複数回含まれています。")
+            raise engine.ModelDecodeError("話者一覧に同じ会話相手が複数回含まれています。")
         if self.selection != "auto" and set(order) != set(self.writers):
-            raise engine.EngineError("話者一覧に指定した会話相手がそろっていません。")
+            raise engine.ModelDecodeError("話者一覧に指定した会話相手がそろっていません。")
         if self.selection == "resume" and order != list(self.writers):
-            raise engine.EngineError("話者一覧の順番が再試行する返信の順番と一致しません。")
+            raise engine.ModelDecodeError("話者一覧の順番が再試行する返信の順番と一致しません。")
         for item, number in zip(plan, order):
             writer = self.writers[number]
             if writer.tracks_affinity:
@@ -155,7 +155,7 @@ class GroupStream:
                 body = without_speaker_label(clean, name).lstrip()
             else:
                 expected = self.writers[number].person["name"]
-                raise engine.EngineError(f"「{expected}」の返信に別の話者名「{name}」が含まれています。返信を再試行してください。")
+                raise engine.ModelDecodeError(f"「{expected}」の返信に別の話者名が含まれています。返信を再試行してください。")
         else:
             return line
         self.check_nested_heading(body)
@@ -194,7 +194,7 @@ class GroupStream:
                 if not self.plan_fenced and (self.leading or self.single_partner and clean.startswith(("「", "『", "*"))):
                     self.named = True
                     return
-                raise engine.EngineError("会話モデルの応答に話者一覧がありません。")
+                raise engine.ModelDecodeError("会話モデルの応答に話者一覧がありません。")
             self.plan_lines.append(clean)
             if clean.endswith("]"):
                 try:
@@ -214,11 +214,11 @@ class GroupStream:
             self.plan_fenced = False
         elif self.index == len(self.order):
             if clean and clean != "```":
-                raise engine.EngineError("話者一覧より多くの返信が返されました。")
+                raise engine.ModelDecodeError("話者一覧より多くの返信が返されました。")
         elif clean == END_REPLY:
             text = "\n".join(self.lines).strip()
             if not text:
-                raise engine.EngineError("会話モデルから空の返信が返されました。")
+                raise engine.ModelDecodeError("会話モデルから空の返信が返されました。")
             self.writers[self.order[self.index]].publish(text, "done")
             self.index += 1
             self.lines.clear()
@@ -262,7 +262,7 @@ class GroupStream:
                     self.check_nested_heading(line[label.end():].lstrip())
                     continue
                 if self.speaker_numbers.get(name) != number:
-                    raise engine.EngineError("話者一覧と本文の話者名が一致しません。")
+                    raise engine.ModelDecodeError("話者一覧と本文の話者名が一致しません。")
                 labeled_text = without_speaker_label(line, name).strip()
                 self.check_nested_heading(labeled_text)
                 if labeled_text:
@@ -270,9 +270,9 @@ class GroupStream:
             elif CLOSED_SPEECH.fullmatch(line):
                 quoted_speech = True
         if number and (folded_partners or has_player) and not (named_speech or quoted_speech):
-            raise engine.EngineError("主人公に応じる会話相手の本文がありません。")
+            raise engine.ModelDecodeError("主人公に応じる会話相手の本文がありません。")
         if has_player and folded_partners > 1 and not named_speech:
-            raise engine.EngineError("主人公と会話相手の本文の区切りを特定できませんでした。")
+            raise engine.ModelDecodeError("主人公と会話相手の本文の区切りを特定できませんでした。")
 
     def finish_player_plan(self, *, turn_marker):
         """Bind explicit player blocks to the adjacent partner without creating a user turn."""
@@ -282,11 +282,11 @@ class GroupStream:
         if not blocks[-1]:
             blocks.pop()
         elif (not turn_marker and self.finish_reason != "stop") or END_REPLY.startswith(blocks[-1].splitlines()[-1].strip()):
-            raise engine.EngineError("主人公を含む返信が途中で終了しました。もう一度お試しください。")
+            raise engine.ModelDecodeError("主人公を含む返信が途中で終了しました。もう一度お試しください。")
         plan = self.player_plan
         partners = [item for item in plan if self.speaker_number(item) != 0]
         if not partners or not blocks or not all(blocks):
-            raise engine.EngineError("主人公に応じる会話相手の本文がありません。")
+            raise engine.ModelDecodeError("主人公に応じる会話相手の本文がありません。")
         bodies = []
         prefix = list(self.leading)
         if len(blocks) == len(plan):
@@ -311,7 +311,7 @@ class GroupStream:
             bodies = blocks
             bodies[0] = "\n".join([*prefix, bodies[0]])
         else:
-            raise engine.EngineError("主人公と会話相手の本文の区切りを特定できませんでした。もう一度お試しください。")
+            raise engine.ModelDecodeError("主人公と会話相手の本文の区切りを特定できませんでした。もう一度お試しください。")
         self.read_plan(partners)
         for number, body in zip(self.order, bodies):
             body = "\n".join(self.player_line(line) or line for line in body.splitlines())
@@ -321,7 +321,7 @@ class GroupStream:
         if self.finish_reason == "length":
             raise engine.EngineError("会話モデルの出力上限に達し、返信が途中で終了しました。")
         if self.finish_reason != "stop" and not (comfy and self.finish_reason is None):
-            raise engine.EngineError("話者名付きの返信の完了を確認できませんでした。")
+            raise engine.ModelDecodeError("話者名付きの返信の完了を確認できませんでした。")
         source = [self.normalize_heading(line) for line in answer.strip().splitlines()]
         plain = self.single_partner and not any(
             (label := NAME_LABEL.match(line.strip())) and label[1].strip() in self.speaker_numbers for line in source)
@@ -350,7 +350,7 @@ class GroupStream:
                     continue
                 number = self.speaker_numbers.get(name)
                 if number not in self.writers:
-                    raise engine.EngineError("返信の話者名を候補の一人に特定できませんでした。")
+                    raise engine.ModelDecodeError("返信の話者名を候補の一人に特定できませんでした。")
                 body_line = without_speaker_label(clean, name)
                 self.check_nested_heading(body_line)
                 if not (replies and after_aside and replies[-1][0] == number):
@@ -359,29 +359,29 @@ class GroupStream:
                     replies.append((number, lines))
                 after_aside = False
             if (not replies and not after_aside) or body_line.startswith(("[", "```")):
-                raise engine.EngineError("話者名付きの返信の区切りを読み取れませんでした。")
+                raise engine.ModelDecodeError("話者名付きの返信の区切りを読み取れませんでした。")
             lines.append(line)
         bodies = []
         # TextGenerateV2 returns decoded text and no finish_reason. Without a turn
         # marker, only accept a self-contained script covering every eligible partner.
         check_comfy_script = self.finish_reason is None and not turn_marker
         if check_comfy_script and (plain or {number for number, _ in replies} != set(self.writers)):
-            raise engine.EngineError("話者名付きの返信の完了を確認できませんでした。")
+            raise engine.ModelDecodeError("話者名付きの返信の完了を確認できませんでした。")
         for number, lines in replies:
             lines = "\n".join(lines).strip().splitlines()
             closed = bool(lines and lines[-1].strip() == END_REPLY)
             if closed:
                 lines.pop()
             if any(line.strip() == END_REPLY for line in lines):
-                raise engine.EngineError("話者名付きの返信の区切りを読み取れませんでした。")
+                raise engine.ModelDecodeError("話者名付きの返信の区切りを読み取れませんでした。")
             text = "\n".join(lines)
             if PLAYER_CUE in text:
                 self.check_player_plan_block(text, number)
             body = clean_reply(text, self.writers[number].person["name"]).strip()
             if not body:
-                raise engine.EngineError("会話モデルから空の返信が返されました。")
+                raise engine.ModelDecodeError("会話モデルから空の返信が返されました。")
             if check_comfy_script and not (closed or CLOSED_SPEECH.fullmatch(body)):
-                raise engine.EngineError("話者名付きの返信の完了を確認できませんでした。")
+                raise engine.ModelDecodeError("話者名付きの返信の完了を確認できませんでした。")
             bodies.append(body)
         self.read_plan([{"speaker": number} for number, _ in replies], named=True)
         log = model_log.current.get()
@@ -416,7 +416,7 @@ class GroupStream:
         if not self.order or self.index != len(self.order):
             if self.finish_reason == "length":
                 raise engine.EngineError("会話モデルの出力上限に達し、返信が途中で終了しました。")
-            raise engine.EngineError("複数人の返信が途中で終了しました。もう一度お試しください。")
+            raise engine.ModelDecodeError("複数人の返信が途中で終了しました。もう一度お試しください。")
 
 
 def reply(conf, profile, history, writers, selection, on_plan):

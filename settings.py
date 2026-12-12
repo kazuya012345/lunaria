@@ -7,12 +7,14 @@ import engine
 from persona import ANIMA_DIRECTOR, DEFAULT_SYSTEM, MINIMAX_DIRECTOR, MOSS_DIRECTOR, SUGGEST_SYSTEM
 
 EFFORT_LEVELS = ("server", "none", "low", "medium", "high")
+DEFAULT_CHAT_DECODE_RETRIES = 5
+MAX_CHAT_DECODE_RETRIES = 2**53 - 1
 OLD_STORY_PROMPT_HASH = "a821add87bf6558302e58e19fd718c4681fe94a0f07d1f0376fba2dadbe09da1"
 
 
 def defaults():
     return {**engine.REASONING_DEFAULTS, "provider": "abyss", "chat_url": os.getenv("ABYSS_URL", "http://127.0.0.1:8082/v1").rstrip("/"), "model": "",
-            "deepseek_reply_repetition_penalty": None, "chat_timeout_seconds": None,
+            "deepseek_reply_repetition_penalty": None, "chat_timeout_seconds": None, "chat_decode_retries": None,
             "image_url": engine.COMFY_URL, "image_engine": "minimax", "anima_model": "hakushimixanima_v100.safetensors",
             "anima_text_encoder": "qwen_3_06b_base.safetensors", "anima_vae": "qwen_image_vae.safetensors",
             "anima_lora": "", "anima_lora_enabled": False, "anima_strength": 1.0, "anima_trigger": "", "anima_system": ANIMA_DIRECTOR,
@@ -48,6 +50,11 @@ def update(current, body):
         if seconds is not None and (type(seconds) is not int or not 1 <= seconds <= engine.MAX_TIMEOUT_SECONDS):
             raise ValueError(f"会話モデルのタイムアウトは 1〜{engine.MAX_TIMEOUT_SECONDS} 秒の整数で指定してください。")
         conf["chat_timeout_seconds"] = seconds
+    if "chat_decode_retries" in body:
+        retries = body["chat_decode_retries"]
+        if retries is not None and (type(retries) is not int or not 0 <= retries <= MAX_CHAT_DECODE_RETRIES):
+            raise ValueError("応答の自動リトライ回数は0以上の整数で指定してください。")
+        conf["chat_decode_retries"] = retries
     if "deepseek_reply_repetition_penalty" in body:
         penalty = body["deepseek_reply_repetition_penalty"]
         if penalty is not None and (type(penalty) not in (int, float) or not 0 < penalty <= sys.float_info.max):
@@ -121,6 +128,8 @@ def public(conf):
     return {**{k: v for k, v in conf.items() if k != "api_key"}, "has_key": bool(conf["api_key"]),
             "default_chat_timeout_seconds": engine.CHAT_TIMEOUT, "default_comfy_timeout_seconds": engine.TIMEOUT,
             "max_timeout_seconds": engine.MAX_TIMEOUT_SECONDS,
+            "default_chat_decode_retries": DEFAULT_CHAT_DECODE_RETRIES,
+            "max_chat_decode_retries": MAX_CHAT_DECODE_RETRIES,
             "default_system": DEFAULT_SYSTEM, "default_image_system": MINIMAX_DIRECTOR,
             "default_anima_system": ANIMA_DIRECTOR, "default_moss_system": MOSS_DIRECTOR,
             "default_suggest_system": SUGGEST_SYSTEM, "default_model": engine.CHAT_MODEL, "workflow": engine.WORKFLOW.name}

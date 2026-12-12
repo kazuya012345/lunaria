@@ -354,6 +354,7 @@ svg.ico {
 }
 
 .columns {
+  --panel-height:calc(100dvh - var(--topbar-height) - 2 * var(--workspace-padding-y));
   flex:1;
   display:grid;
   grid-template-columns:minmax(0,1fr) minmax(228px,27%);
@@ -375,7 +376,7 @@ svg.ico {
 .conversation {
   display:flex;
   flex-direction:column;
-  height:calc(100dvh - var(--topbar-height) - 2 * var(--workspace-padding-y));
+  height:var(--panel-height);
   min-height:min-content;
 }
 
@@ -626,6 +627,13 @@ details.reply-parameters {
   max-height:260px;
 }
 
+.image-message-actions {
+  display:flex;
+  flex-wrap:wrap;
+  gap:4px 12px;
+  margin-top:6px;
+}
+
 .composer-area {
   padding:0 20px 12px;
   margin-top:auto;
@@ -718,11 +726,22 @@ textarea:focus,input:focus,select:focus {
   margin:0 7px;
 }
 
+.profile-panel {
+  display:flex;
+  flex-direction:column;
+  max-height:var(--panel-height);
+}
+
 .profile-panel .section-heading {
+  flex-shrink:0;
   padding:12px 17px;
 }
 
 .profile-inner {
+  min-height:0;
+  overflow-y:auto;
+  overscroll-behavior-y:contain;
+  scrollbar-gutter:stable;
   padding:19px 18px 20px;
 }
 

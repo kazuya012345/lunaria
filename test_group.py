@@ -577,11 +577,54 @@ class GroupTest(unittest.TestCase):
             with self.subTest(answer=answer), patch.object(engine, "generate_text", return_value=answer) as model:
                 mid = app.enqueue(self.room, {"kind": "text", "content": "どうしたの？", "target": target})["id"]
                 turns = self.wait(mid, "failed")
-                self.assertEqual(model.call_count, 1)
+                self.assertEqual(model.call_count, 1 + settings.DEFAULT_CHAT_DECODE_RETRIES)
                 self.assertFalse(any(m["status"] == "done" and m["meta"].get("reply_to") == mid for m in turns))
                 self.assertEqual(self.api("GET", "/api/rooms/" + self.room)[1]["scores"], {})
 
+    def test_auto_retry_discards_unreadable_reply_before_publishing(self):
+        path = "/api/rooms/" + self.room
+        self.assertEqual(self.api("PUT", "/api/settings", {"chat_decode_retries": 1})[0], 200)
+        seen = []
+        raw = group_answer((1, "破棄される本文"))
+        accepted = group_answer((2, "表示される本文"))
+
+        def stream(conf, turns, *, on_text, **kwargs):
+            first = not seen
+            answer = raw if first else accepted
+            on_text(answer)
+            seen.append(self.api("GET", path)[1]["messages"])
+            if first:
+                answer += "余分な返信\n"
+                on_text(answer)
+            return answer
+
+        with patch.object(engine, "generate_text", side_effect=stream) as model:
+            mid = app.enqueue(self.room, {"kind": "text", "content": "誰か答えて"})["id"]
+            rows = self.wait(mid)
+        self.assertEqual(model.call_count, 2)
+        self.assertEqual([[m["role"] for m in snapshot] for snapshot in seen], [["user"], ["user"]])
+        self.assertEqual(seen[-1][0]["meta"]["auto_retry"], 1)
+        self.assertEqual([m["content"] for m in rows], ["誰か答えて", "表示される本文"])
+
+    def test_auto_retry_setting_and_response_error_classification(self):
+        route = "/api/settings"
+        for invalid in (-1, 1.5, True, "2"):
+            self.assertEqual(self.api("PUT", route, {"chat_decode_retries": invalid})[0], 400)
+        self.assertEqual(self.api("PUT", route, {"chat_decode_retries": 0})[1]["chat_decode_retries"], 0)
+        self.assertIsNone(self.api("PUT", route, {"chat_decode_retries": None})[1]["chat_decode_retries"])
+        for error, calls in ((engine.EngineTimeout("timeout"), 1), (engine.ModelDecodeError("invalid JSON"), 6)):
+            with self.subTest(error=error), patch.object(engine, "request", side_effect=error) as model:
+                mid = app.enqueue(self.room, {"kind": "text", "content": "聞こえる？"})["id"]
+                rows = self.wait(mid, "failed")
+                self.assertFalse(any(m["meta"].get("reply_to") == mid for m in rows))
+                self.assertEqual(model.call_count, calls)
+        with self.assertRaises(engine.ModelDecodeError):
+            engine.read_chat_json(io.BytesIO(b"{invalid"))
+        with self.assertRaises(engine.ModelDecodeError):
+            engine.parse_stream_events([b"data: {invalid\n", b"\n"], False, lambda text: None)
+
     def test_planned_reply_to_one_partner_never_streams_another_speakers_line(self):
+        self.api("PUT", "/api/settings", {"chat_decode_retries": 0})
         cfg = {"mode": "auto", "initial": 40, "rules": {}}
         partners = [{**person, "affinity": cfg} for person in self.profiles["companions"]]
         profile = {**self.profiles, "affinity": cfg, "companions": partners}
@@ -648,6 +691,7 @@ class GroupTest(unittest.TestCase):
             self.assertEqual([m["meta"]["speaker_id"] for m in messages if m["role"] == "assistant"], [kai["id"], yui["id"]])
 
     def test_group_retry_keeps_only_the_correctly_attributed_completed_speaker(self):
+        self.api("PUT", "/api/settings", {"chat_decode_retries": 0})
         cfg = {"mode": "auto", "initial": 40, "rules": {}}
         kai = {**self.profiles["companions"][0], "affinity": cfg}
         profile = {**self.profiles, "name": "澪", "affinity": cfg, "companions": [kai]}
@@ -1100,6 +1144,7 @@ class GroupTest(unittest.TestCase):
             app.profile_from({**self.profiles, "affinity":{"initial":101}})
 
     def test_partial_reply_visible_before_stream_ends_and_group_retry(self):
+        self.api("PUT", "/api/settings", {"chat_decode_retries": 0})
         waiting, resume = threading.Event(), threading.Event()
         calls = []
         def model(base, path, body, **kwargs):
@@ -1171,7 +1216,7 @@ class GroupTest(unittest.TestCase):
 
     def test_raw_model_log_survives_rejected_speaker_list_and_retry(self):
         key = "test-private-token"
-        self.api("PUT", "/api/settings", {"api_key": key, "log_mode": True})
+        self.api("PUT", "/api/settings", {"api_key": key, "log_mode": True, "chat_decode_retries": 0})
 
         def response(raw, mime):
             reply = io.BytesIO(raw.encode())
@@ -1233,6 +1278,7 @@ class GroupTest(unittest.TestCase):
         self.assertEqual(first.read_bytes(), original)
 
     def test_cancel_partial_group_and_ignore_late_reply_after_next_send(self):
+        self.api("PUT", "/api/settings", {"chat_decode_retries": 0})
         cfg = {"mode": "auto", "initial": 50, "rules": {}}
         profile = {**self.profiles, "affinity": cfg, "introduction": "朝になった。"}
         with app.database() as db:
@@ -2086,6 +2132,63 @@ class GroupTest(unittest.TestCase):
                     self.assertEqual(graph["sample"]["inputs"]["model"], ["lora" if lora else "model", 0])
                     self.assertEqual(graph["positive"]["inputs"]["clip"], ["lora",1] if lora else ["clip",0])
             upload.assert_not_called()
+
+    def test_regenerate_uses_saved_image_prompt_without_rewriting_it(self):
+        path = "/api/rooms/" + self.room + "/messages"
+        prompt = "Travelers in sunlight.\ninkwork"
+        edited_prompt = "  Travelers at dusk.\nWatercolor.  "
+        with app.database() as db:
+            db.preferences.update(image_engine="anima", anima_lora_enabled=True,
+                                  anima_lora="ink.safetensors", anima_trigger="inkwork")
+            original = app.insert_message(db, self.room, "user", "request", "港の二人", meta={"size": "wide"})
+            image = app.insert_message(db, self.room, "assistant", "image", "港の二人",
+                                       meta={"reply_to": original, "prompt": prompt, "image_engine": "anima",
+                                             "url": "/images/" + original + ".png", "references": []})
+            fork_id = "a" * 32
+            app.fork_room(db, self.room, fork_id)
+        output = {"save": {"images": [{"filename": "anima.png", "subfolder": "", "type": "output"}]}}
+        buffer = io.BytesIO()
+        Image.new("RGB", (8, 8)).save(buffer, "PNG")
+        original_file = app.DATA / "images" / (original + ".png")
+        original_file.write_bytes(buffer.getvalue())
+        with patch.object(engine, "generate_text", return_value=edited_prompt) as rewrite, patch.object(engine, "run") as render:
+            code, preview = self.api("POST", "/api/rooms/" + self.room + "/image-prompt",
+                                     {"image": image, "prompt": "Watercolor draft"})
+            self.assertEqual((code, preview["prompt"]), (200, edited_prompt))
+            self.assertIn("Watercolor draft", rewrite.call_args.args[1][-1][1])
+            render.assert_not_called()
+        with patch.object(engine, "generate_text") as writer, \
+                patch.object(engine, "run", side_effect=[engine.EngineError("offline"), output, output]) as run, \
+                patch.object(engine, "request", return_value=buffer.getvalue()):
+            status, job = self.api("POST", path, {"regenerate": image})
+            self.assertEqual(status, 202)
+            failed = self.wait(job["id"], "failed")
+            self.assertIn(image, [turn["id"] for turn in failed])
+            self.assertEqual(self.api("POST", path, {"retry": job["id"]})[0], 202)
+            turns = self.wait(job["id"])
+            self.assertNotIn(image, [turn["id"] for turn in turns])
+            self.assertTrue(original_file.exists())
+            replacement = turns[-1]["id"]
+            self.assertEqual(turns[-1]["meta"]["prompt"], prompt)
+            self.assertEqual(turns[-1]["meta"]["reply_to"], job["id"])
+            self.assertEqual(self.api("POST", path, {"regenerate": replacement, "prompt": " "})[0], 400)
+            status, edited_job = self.api("POST", path, {"regenerate": replacement, "prompt": edited_prompt})
+            self.assertEqual(status, 202)
+            turns = self.wait(edited_job["id"])
+            self.assertEqual(turns[-1]["meta"]["prompt"], edited_prompt)
+            self.assertEqual([turn["kind"] for turn in turns], ["request", "image"])
+            for _ in range(100):
+                with app.database(write=False) as db:
+                    if not db.deleted_images:
+                        break
+                time.sleep(0.01)
+            self.assertFalse((app.DATA / "images" / (job["id"] + ".png")).exists())
+            self.assertEqual(run.call_count, 3)
+            for call, expected in zip(run.call_args_list, (prompt, prompt, edited_prompt)):
+                graph = call.args[1]
+                self.assertEqual(graph["positive"]["inputs"]["text"], expected)
+                self.assertEqual(graph["latent"]["inputs"]["width"], 1216)
+            writer.assert_not_called()
 
     def test_scene_reference_person_controls_minimax_uploads_and_survives_retry(self):
         kai, yui = self.profiles["companions"]

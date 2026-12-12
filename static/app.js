@@ -272,7 +272,7 @@ function updateComposer() {
     $('send').disabled = blocked;
     $('send').querySelector('span').textContent = continuing ? '続きを描く' : '送信';
     $('send').setAttribute('aria-label', continuing ? '会話の続きを描く' : 'メッセージを送信');
-    document.querySelectorAll('[data-action="image"], [data-image-scene], [data-image-turn]').forEach(b => b.disabled = !state.room || state.sending);
+    document.querySelectorAll('[data-action="image"], [data-image-scene], [data-image-turn], [data-regenerate], [data-edit-image-prompt]').forEach(b => b.disabled = !state.room || state.sending);
     document.querySelectorAll('[data-retry]').forEach(b => b.disabled = b.hasAttribute('data-image-retry') ? state.sending : blocked);
 }
 function messageText(message) {
@@ -398,7 +398,8 @@ function renderMessages(forceBottom = false, start = 0) {
                 '</h3><p>' + messageText(m) + '</p>' + drawScene + '</article>';
         let content = '';
         if (m.status === 'pending') {
-            const note = m.meta.retried ? (m.kind === 'request' ? '画像生成を再試行しています…' : '返信を再試行しています…') :
+            const note = m.meta.auto_retry ? '返信を自動で再試行しています…（' + esc(m.meta.auto_retry) + '回目）' :
+                m.meta.retried ? (m.kind === 'request' ? '画像生成を再試行しています…' : '返信を再試行しています…') :
                 m.kind === 'request' ? '場面を描いています…' : m.kind === 'continue' ? '続きを描いています…' : '返事を書いています…';
             content += '<p class="msg-note" role="status">' + note + '</p>';
         }
@@ -433,7 +434,11 @@ function renderMessages(forceBottom = false, start = 0) {
             return '<article data-message="' + m.id + '" class="reply-turn"><div data-reply-text>' +
                 replySections(r, m) + '</div>' + (content ? '<div class="reply-notes">' + content + '</div>' : '') + '</article>';
         }
-        const body = m.kind === 'image' ? '<button class="message-image" data-show="' + m.id + '" aria-label="生成画像を拡大"><img alt="' + esc(m.content) + '" src="' + esc(m.meta.url) + '"></button>' :
+        const regenerate = m.kind === 'image' && m.status === 'done' && typeof m.meta.prompt === 'string' && m.meta.prompt.trim()
+            ? '<div class="image-message-actions"><button type="button" class="text-link" data-regenerate="' + esc(m.id) + '">再生成</button>' +
+                '<button type="button" class="text-link" data-edit-image-prompt="' + esc(m.id) + '">プロンプトを変更して再生成</button></div>'
+            : '';
+        const body = m.kind === 'image' ? '<button class="message-image" data-show="' + m.id + '" aria-label="生成画像を拡大"><img alt="' + esc(m.content) + '" src="' + esc(m.meta.url) + '"></button>' + regenerate :
             '<div class="bubble">' + (m.kind === 'request' ? '画像生成 · ' : '') + messageText(m) + '</div>';
         return '<article data-message="' + m.id + '" class="msg ' + (user ? 'user' : 'assistant') + '">' + (user ? '' : avatar(r)) + '<div class="msg-body"><div class="msg-meta"><strong>' + esc(user ? (r.profile.protagonist?.name || 'あなた') : 'ComfyUI') + '</strong><time>' + timeFmt.format(d) + '</time></div>' + body + content + '</div></article>';
     }
@@ -492,6 +497,17 @@ function schedule() {
                 return;
             if (!tail.length)
                 return await refreshRoomSelection(ver);
+            if (tail.some(m => m.status === 'done' && m.meta.replaces_image &&
+                    messages.some(old => old.id === m.meta.replaces_image))) {
+                const updated = await api('/api/rooms/' + rid);
+                if (ver !== state.selecting || room !== state.room) return;
+                state.room = updated;
+                renderRoom();
+                renderMessages(false);
+                if (state.page === 'gallery') await showGallery();
+                schedule();
+                return;
+            }
             const previous = messages.splice(start, messages.length - start, ...tail);
             for (const [i, m] of tail.entries()) {
                 if (m.meta.parameters && m.status === 'done') {
@@ -504,11 +520,12 @@ function schedule() {
                     state.room.scores[m.meta.speaker_id] = m.meta.affinity.score;
                 }
             }
-            if (tail.length !== previous.length || tail.some((m, i) => m.id !== previous[i].id || m.status !== previous[i].status)) {
+            const changedStatus = (m, i) => m.id !== previous[i]?.id || m.status !== previous[i].status ||
+                m.meta.auto_retry !== previous[i].meta.auto_retry;
+            if (tail.length !== previous.length || tail.some(changedStatus)) {
                 if (tail.some(m => m.meta.affinity || m.meta.parameters))
                     renderRoom();
-                const changed = tail.findIndex((m, i) => m.id !== previous[i]?.id ||
-                    m.status !== previous[i].status || m.content !== previous[i].content);
+                const changed = tail.findIndex((m, i) => changedStatus(m, i) || m.content !== previous[i].content);
                 renderMessages(false, start + (changed < 0 ? tail.length : changed));
                 if (state.page === 'gallery' && tail.some(m => m.kind === 'image'))
                     await showGallery();
@@ -529,7 +546,7 @@ function schedule() {
     }, pending() ? 220 : 1050);
 }
 async function postMessage(body) {
-    const isImage = body.kind === 'request' || (body.retry && state.room?.messages.find(m => m.id === body.retry)?.kind === 'request');
+    const isImage = body.kind === 'request' || body.regenerate || (body.retry && state.room?.messages.find(m => m.id === body.retry)?.kind === 'request');
     if (!state.room || (!isImage && pending()) || state.sending)
         return;
     if (!isImage) clearIdeas();
@@ -1264,6 +1281,42 @@ async function imageForm(sceneId = '') {
         navigate('chat');
     });
 }
+function editImagePrompt(imageId) {
+    const image = state.room?.messages.find(m => m.id === imageId);
+    if (!image) return;
+    const rid = state.selected;
+    showModal('プロンプトを変更して再生成', '<form id="editImagePromptForm"><label class="field">' +
+        '<span>画像プロンプト</span><textarea name="prompt" rows="8" required></textarea></label>' +
+        '<button type="button" class="secondary" id="remakePrompt">LLMでプロンプトを再作成</button>' +
+        actions('再生成') + '</form>');
+    const input = $('editImagePromptForm').elements.prompt;
+    input.value = image.meta.prompt;
+    const initial = input.value;
+    const form = input.form, remake = $('remakePrompt'), submit = form.querySelector('[type="submit"]');
+    remake.onclick = async () => {
+        if (submit.disabled) return;
+        remake.disabled = submit.disabled = input.readOnly = true;
+        remake.textContent = 'プロンプトを作成中…';
+        const error = form.querySelector('.form-error');
+        error.textContent = '';
+        try {
+            const result = await api('/api/rooms/' + rid + '/image-prompt', 'POST', { image: imageId, prompt: input.value });
+            if (form.isConnected && modal.open && rid === state.selected) input.value = result.prompt;
+        } catch (err) {
+            error.textContent = err.message;
+        } finally {
+            remake.disabled = submit.disabled = input.readOnly = false;
+            remake.textContent = 'LLMでプロンプトを再作成';
+        }
+    };
+    onForm('editImagePromptForm', async (form, fd) => {
+        const prompt = fd.get('prompt');
+        if (!form.isConnected || !modal.open || rid !== state.selected || state.sending || remake.disabled) return;
+        if (!prompt.trim()) throw new Error('画像プロンプトを入力してください。');
+        await postMessage(prompt === initial ? { regenerate: imageId } : { regenerate: imageId, prompt });
+        if (form.isConnected && modal.open) modal.close();
+    });
+}
 async function showGallery() {
     navigate('gallery');
     const items = await api('/api/gallery');
@@ -1372,6 +1425,9 @@ async function connectionForm() {
         field('chat_url', '会話 API のベース URL', saved.chat_url, { required: true, type: 'url', limit: 2048 }) +
         field('chat_timeout_seconds', '会話モデルのタイムアウト（秒）', saved.chat_timeout_seconds ?? '', {
             type: 'number', hint: '1800 秒で 30 分です。ストリーミングでは次のデータが届くまで、ComfyUI ではジョブの完了を待つ時間です。' }) +
+        field('chat_decode_retries', '応答の自動リトライ回数', saved.chat_decode_retries ?? '', {
+            type: 'number', placeholder: '空欄で ' + saved.default_chat_decode_retries + ' 回',
+            hint: 'チャットの応答を読み取れなかったときに再試行します。0 回でオフになります。' }) +
         field('model', 'モデル名', saved.model, { limit: 250, list: 'models' }) + '<datalist id="models"></datalist><div class="form-tools"><button type="button" class="secondary" id="modelList">モデル一覧を取得</button><span class="hint" id="modelHint"></span></div>' +
         field('deepseek_reply_repetition_penalty', 'DeepSeek V4.1 Flash のリピートペナルティ（返信）',
             saved.deepseek_reply_repetition_penalty ?? '', { type: 'number', placeholder: '空欄でサーバーに任せる',
@@ -1401,6 +1457,8 @@ async function connectionForm() {
     const form = $('connectionForm'), prov = $('provider');
     const timeoutInput = form.elements.chat_timeout_seconds;
     Object.assign(timeoutInput, { min: '1', max: String(saved.max_timeout_seconds), step: '1' });
+    const retryInput = form.elements.chat_decode_retries;
+    Object.assign(retryInput, { min: '0', max: String(saved.max_chat_decode_retries), step: '1' });
     const penaltyInput = form.elements.deepseek_reply_repetition_penalty;
     Object.assign(penaltyInput, { min: '0', step: 'any' });
     penaltyInput.oninput = () => penaltyInput.setCustomValidity(
@@ -1421,6 +1479,7 @@ async function connectionForm() {
     const collect = () => {
         const data = Object.fromEntries(new FormData(form));
         data.chat_timeout_seconds = timeoutInput.value === '' ? null : timeoutInput.valueAsNumber;
+        data.chat_decode_retries = retryInput.value === '' ? null : retryInput.valueAsNumber;
         if (!penaltyInput.disabled) data.deepseek_reply_repetition_penalty = penaltyInput.value === '' ? null : penaltyInput.valueAsNumber;
         if (data.image_engine === 'anima') data.anima_lora_enabled = form.elements.anima_lora_enabled.checked;
         if ('anima_strength' in data) data.anima_strength = form.elements.anima_strength.valueAsNumber;
@@ -1582,6 +1641,10 @@ document.addEventListener('click', async (e) => {
             return await getIdeas();
         if (b.dataset.retry)
             return await postMessage({ retry: b.dataset.retry });
+        if (b.dataset.regenerate)
+            return await postMessage({ regenerate: b.dataset.regenerate });
+        if (b.dataset.editImagePrompt)
+            return editImagePrompt(b.dataset.editImagePrompt);
         if (b.dataset.imageScene)
             return await imageForm(b.dataset.imageScene);
         if (b.dataset.jumpScene)

@@ -219,6 +219,8 @@ def fork_room(db, source, rid):
     ids = {m["id"]: uuid.uuid4().hex for m in original["messages"]}
     for row in original["messages"]:
         meta = deepcopy(row["meta"])
+        if meta.get("replaces_image") in ids:
+            meta["replaces_image"] = ids[meta["replaces_image"]]
         reply_to = meta.pop("reply_to", None)
         if reply_to in ids:
             meta["reply_to"] = ids[reply_to]
@@ -412,6 +414,7 @@ def entries(db, rid, starting_at=None):
         del message["seq"]
         message["meta"].pop("_affinity_before", None)
         message["meta"].pop("_image_context", None)
+        message["meta"].pop("_image_prompt", None)
         if message["kind"] == "text" and message["role"] == "assistant" and not message["meta"].get("narrator"):
             partial = message["status"] in ("streaming", "interrupted")
             speaker = message["meta"].get("speaker")
@@ -530,12 +533,13 @@ def rewind_turn(rid, mid, cancelling):
 
 
 class ReplyWriter:
-    def __init__(self, rid, mid, person, previous, reply_id, definitions, values):
+    def __init__(self, rid, mid, person, previous, reply_id, definitions, values, staged=None):
         self.rid, self.person = rid, person
         self.meta = {"speaker": person["name"], "speaker_id": person["id"], "reply_to": mid}
         self.reply_id = reply_id
         self.last_write = 0
         self.pending_text = ""
+        self.staged = staged
         self.cfg = person.get("affinity") or {}
         self.tracks_affinity = bool(self.cfg and self.cfg["mode"] != "off")
         self.score = previous["score"] if previous else self.cfg.get("initial", 50)
@@ -549,10 +553,17 @@ class ReplyWriter:
 
     def publish(self, text, status="streaming"):
         if status == "done":
-            text = clean_reply(text, self.person["name"])
-            if not text.strip():
-                raise engine.EngineError("会話モデルの返信に本文がありません。もう一度お試しください。")
+            cleaned = clean_reply(text, self.person["name"])
+            if not cleaned.strip():
+                raise engine.ModelDecodeError("会話モデルの返信に本文がありません。もう一度お試しください。")
+            if self.staged is not None:
+                self.pending_text = ""
+                self.staged.append((self, text))
+                return
+            text = cleaned
         self.pending_text = text if status == "streaming" else ""
+        if self.staged is not None:
+            return
         current = time.monotonic()
         if status == "streaming":
             if self.reply_id and current - self.last_write < 0.12:
@@ -597,6 +608,27 @@ class ReplyWriter:
 
 
 def write_turn(rid, mid, conf, profile, history, speakers, selection):
+    retries = conf.get("chat_decode_retries")
+    if retries is None:
+        retries = settings.DEFAULT_CHAT_DECODE_RETRIES
+    for attempt in range(retries + 1):
+        generation.check()
+        if attempt:
+            with database() as db:
+                require_pending(db, rid, mid)
+                db.message(rid, mid)["meta"]["auto_retry"] = attempt
+        try:
+            return write_turn_attempt(rid, mid, conf, profile, history, speakers, selection,
+                                      buffer_reply=retries > 0, retrying=attempt > 0)
+        except engine.ModelDecodeError as exc:
+            if attempt == retries:
+                raise
+            log = model_log.current.get()
+            if log:
+                log.section(f"返信の自動リトライ {attempt + 1}/{retries}", str(exc))
+
+
+def write_turn_attempt(rid, mid, conf, profile, history, speakers, selection, *, buffer_reply, retrying):
     if not speakers:
         return  # All planned replies were saved before the previous attempt stopped.
     with database(write=False) as db:
@@ -606,14 +638,35 @@ def write_turn(rid, mid, conf, profile, history, speakers, selection):
         interrupted = {m["meta"].get("speaker_id"): m["id"] for m in db.messages(rid)
                        if m["status"] == "interrupted" and m["meta"].get("reply_to") == mid}
 
-    def remember_plan(ids):
+    staged = [] if buffer_reply else None
+    plan = None
+
+    def save_plan(ids):
         with database() as db:
             require_pending(db, rid, mid)
             db.message(rid, mid)["meta"].setdefault("group_speakers", list(ids))
 
+    def remember_plan(ids):
+        nonlocal plan
+        if buffer_reply:
+            plan = ids
+        else:
+            save_plan(ids)
+
     writers = {number: ReplyWriter(rid, mid, person, previous.get(person["id"]), interrupted.get(person["id"]),
-                                   definitions, values.get(person["id"], {}))
+                                   definitions, values.get(person["id"], {}), staged)
                for number, person in speakers}
+
+    def commit_staged():
+        if not buffer_reply:
+            return
+        if plan is not None:
+            save_plan(plan)
+        for writer in writers.values():
+            writer.staged = None
+        for writer, text in staged:
+            writer.publish(text, "done")
+
     try:
         if profile.get("companions") or definitions:
             group_chat.reply(conf, profile, history, writers, selection, remember_plan)
@@ -623,11 +676,15 @@ def write_turn(rid, mid, conf, profile, history, speakers, selection):
                 writer.judgment = engine.assess_affinity(conf, profile, history, writer.person, writer.score, writer.learned)
             answer = engine.reply(conf, profile, history, writer.person, on_text=writer.publish, judgment=writer.judgment)
             writer.publish(answer, "done")
-    except engine.EngineError:
+    except engine.EngineError as exc:
+        if retrying or (buffer_reply and isinstance(exc, engine.ModelDecodeError)):
+            raise
+        commit_staged()
         for writer in writers.values():
             if writer.pending_text:
                 writer.publish(writer.pending_text, "interrupted")
         raise
+    commit_staged()
 
 
 def process(rid, mid, conf, profile, history, kind, content, size, speakers, selection, scene, directions, image_refs=()):
@@ -637,17 +694,21 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
         with generation.active(mid), model_log.operation(DATA, operation, conf, room=rid, message=mid) as log:
             with database(write=False) as db:
                 require_pending(db, rid, mid)
+                saved_prompt = db.message(rid, mid)["meta"].get("_image_prompt")
             image_meta = None
             if operation == "chat":
                 write_turn(rid, mid, conf, profile, history, speakers, selection)
             else:
                 description = "" if scene and content == SELECTED_SCENE_CAPTION else content
-                image, prompt = engine.draw(conf, profile, history, description, size, scene=scene, directions=directions,
-                                            references=image_refs)
+                if saved_prompt is not None:
+                    image, prompt = engine.render_scene_image(conf, saved_prompt, size, image_refs, final_prompt=True)
+                else:
+                    image, prompt = engine.draw(conf, profile, history, description, size, scene=scene,
+                                                directions=directions, references=image_refs)
                 if not image.startswith(b"\x89PNG\r\n\x1a\n"):
                     raise engine.EngineError("画像が PNG 形式ではありません。SaveImage ノードを確認してください。")
                 image_meta = {"url": "/images/" + mid + ".png", "reply_to": mid, "prompt": prompt,
-                              "image_engine": conf["image_engine"], "references": image_refs}
+                              "image_engine": conf["image_engine"], "references": image_refs, "size": size}
                 if conf["image_engine"] == "anima" and conf["anima_lora_enabled"]:
                     image_meta.update(lora=conf["anima_lora"], lora_strength=conf["anima_strength"])
             with database() as db:
@@ -656,10 +717,15 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
                 anchor["status"] = "done"
                 anchor["meta"].pop("directions", None)
                 anchor["meta"].pop("_image_context", None)
+                anchor["meta"].pop("_image_prompt", None)
                 # A speaker may have been removed since the failed attempt.
                 db.rooms[rid]["messages"] = [m for m in db.messages(rid) if not (
                     m["status"] == "interrupted" and m["meta"].get("reply_to") == mid)]
                 if image_meta:
+                    replaced_id = anchor["meta"].get("replaces_image")
+                    replaced = db.message(rid, replaced_id) if replaced_id else None
+                    if replaced_id and not replaced:
+                        raise engine.EngineError("元の画像はすでに削除されています。")
                     path = DATA / "images" / (mid + ".png")
                     tmp = path.with_suffix(".tmp")
                     try:
@@ -669,7 +735,17 @@ def process(rid, mid, conf, profile, history, kind, content, size, speakers, sel
                         tmp.unlink(missing_ok=True)
                     caption = anchor["meta"].get("scene_excerpt", content) if content == SELECTED_SCENE_CAPTION else content
                     insert_message(db, rid, "assistant", "image", caption, meta=image_meta)
+                    if replaced:
+                        rows = db.messages(rid)
+                        rows.remove(replaced)
+                        parent = db.message(rid, replaced["meta"].get("reply_to"))
+                        if parent and parent["kind"] == "request" and not any(
+                                row["meta"].get("reply_to") == parent["id"] for row in rows):
+                            rows.remove(parent)
+                        mark_unused_images(db, [replaced["meta"].get("url")])
                 db.rooms[rid]["updated"] = now()
+            if image_meta and replaced:
+                clean_deleted_images()
     except generation.Cancelled:
         return
     except Exception as exc:
@@ -853,6 +929,31 @@ def scene_references(db, profile, rows, body, image_engine):
     return refs
 
 
+def remake_image_prompt(rid, body):
+    with database(write=False) as db:
+        profile = room_record(db, rid)["profile"]
+        image = db.message(rid, body.get("image"))
+        if not image or image["kind"] != "image" or image["status"] != "done":
+            raise Problem(400, "このチャットの生成画像を選んでください。")
+        source = image["meta"]
+        draft = body.get("prompt", source.get("prompt", ""))
+        if not isinstance(draft, str):
+            raise Problem(400, "画像プロンプトを確認してください。")
+        parent = db.message(rid, source.get("reply_to"))
+        meta = parent["meta"] if parent else {}
+        scene = [named_turn(m, profile) for m in db.messages(rid)
+                 if m["kind"] == "text" and m["id"] in meta.get("scene_message_ids", [])]
+        conf = get_settings(db)
+        conf["image_engine"] = source.get("image_engine", meta.get("image_engine", conf["image_engine"]))
+        key = "moss_references" if conf["image_engine"] == "moss" else "references"
+        refs = source.get("references", meta.get(key, []))
+    with model_log.operation(DATA, "image-prompt", conf, room=rid) as log:
+        try:
+            return engine.scene_prompt(conf, profile, [], image["content"], scene, "", refs, draft=draft)
+        except engine.EngineError as exc:
+            raise Problem(502, str(exc) + (log.hint if log else "")) from exc
+
+
 def enqueue(rid, body):
     with database() as db:
         profile = room_record(db, rid)["profile"]
@@ -860,13 +961,42 @@ def enqueue(rid, body):
         conf = get_settings(db)
         target = body.get("target", "auto")
         retry = body.get("retry")
+        regenerate = body.get("regenerate")
         last = actionable_turn(db, rid, retry) if retry else None
-        kind = last["kind"] if last else body.get("kind")
+        kind = "request" if regenerate else last["kind"] if last else body.get("kind")
         if kind != "request" and any(m["status"] == "pending" and m["kind"] != "request" for m in messages):
             raise Problem(409, "このチャットでは返信を生成中です。")
         before = None
         completed = []
-        if retry:
+        if regenerate:
+            image = db.message(rid, regenerate) if isinstance(regenerate, str) else None
+            if not image or image["kind"] != "image" or image["status"] != "done":
+                raise Problem(400, "このチャットの生成画像を選んでください。")
+            source = image["meta"]
+            saved_prompt = source.get("prompt")
+            if not isinstance(saved_prompt, str) or not saved_prompt.strip():
+                raise Problem(409, "この画像の生成プロンプトが保存されていません。")
+            prompt = body.get("prompt", saved_prompt)
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise Problem(400, "画像プロンプトを入力してください。")
+            original = db.message(rid, source.get("reply_to"))
+            original = original if original and original["kind"] == "request" else None
+            original_meta = original["meta"] if original else {}
+            image_engine = source.get("image_engine", original_meta.get("image_engine", conf["image_engine"]))
+            conf["image_engine"] = image_engine
+            size = source.get("size", original_meta.get("size", "square"))
+            scene_ids = original_meta.get("scene_message_ids", [])
+            content = original["content"] if original else image["content"]
+            key = "moss_references" if image_engine == "moss" else "references"
+            meta = {key: source.get("references", original_meta.get(key, [])), "_image_prompt": prompt,
+                    "image_engine": image_engine, "size": size, "target": "auto", "replaces_image": regenerate}
+            if scene_ids:
+                meta["scene_message_ids"] = scene_ids
+            if "scene_excerpt" in original_meta:
+                meta["scene_excerpt"] = original_meta["scene_excerpt"]
+            mid = insert_message(db, rid, "user", kind, content, "pending", meta)
+            meta = db.message(rid, mid)["meta"]
+        elif retry:
             if last["status"] != "failed":
                 raise Problem(409, "失敗したリクエストを選んでください。")
             mid, kind, content = last["id"], last["kind"], last["content"]
@@ -886,6 +1016,7 @@ def enqueue(rid, body):
             completed = [m for m in messages if m["seq"] > before and m["status"] == "done"
                          and m["meta"].get("reply_to") == mid]
             last.update(status="pending", detail="")
+            meta.pop("auto_retry", None)
             meta["retried"] = 1
         else:
             kind, content, size = body.get("kind"), body.get("content"), body.get("size", "square")
@@ -920,10 +1051,16 @@ def enqueue(rid, body):
                 meta["scene_message_ids"] = scene_ids
             mid = insert_message(db, rid, "user", kind, content, "pending", meta)
             meta = db.message(rid, mid)["meta"]
+        replacement = meta.get("replaces_image")
+        if replacement:
+            if not db.message(rid, replacement):
+                raise Problem(409, "元の画像はすでに削除されています。")
+            if any(m["id"] != mid and m["status"] == "pending" and m["meta"].get("replaces_image") == replacement for m in messages):
+                raise Problem(409, "この画像はすでに再生成中です。")
         scene = []
         rows = []
         saved_scene = meta.get("_image_context")
-        if scene_ids and not saved_scene:
+        if scene_ids and not saved_scene and "_image_prompt" not in meta:
             rows = [m for m in messages if m["kind"] == "text" and m["status"] == "done" and m["id"] in scene_ids]
             if len(rows) != len(scene_ids):
                 raise Problem(400, "選んだ会話が見つかりません。場面を選び直してください。")
@@ -941,7 +1078,9 @@ def enqueue(rid, body):
             image_refs = meta[key]
             meta["image_engine"] = image_engine
         for_story = kind in ("text", "continue")
-        if saved_scene:
+        if "_image_prompt" in meta:
+            history = []
+        elif saved_scene:
             history, scene = saved_scene["history"], saved_scene["scene"]
         else:
             history = recent_history(db, rid, profile, before, for_story=for_story)
@@ -1169,9 +1308,11 @@ class Handler(BaseHTTPRequestHandler):
         if progress and not write:
             with database(write=False) as db:
                 return self.send(200, entries(db, *progress.groups()))
-        m = re.fullmatch(r"/api/rooms/([0-9a-f]{32})(/messages|/suggestions|/fork|/cancel|/undo)?", path)
+        m = re.fullmatch(r"/api/rooms/([0-9a-f]{32})(/messages|/image-prompt|/suggestions|/fork|/cancel|/undo)?", path)
         if m:
             rid, suffix = m.groups()
+            if self.command == "POST" and suffix == "/image-prompt":
+                return self.send(200, {"prompt": remake_image_prompt(rid, body)})
             if self.command == "POST" and suffix in ("/cancel", "/undo"):
                 rewind_turn(rid, body.get("message"), suffix == "/cancel")
                 return self.send(200, {"id": rid})

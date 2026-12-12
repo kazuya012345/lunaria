@@ -39,6 +39,10 @@ class EngineTimeout(EngineError):
     pass
 
 
+class ModelDecodeError(EngineError):
+    """A model response could not be read as a chat reply."""
+
+
 class EmptyModelResponse(EngineError):
     """The model completed a request without returning any answer text."""
 
@@ -192,10 +196,17 @@ def sse_data(response):
         yield b"\n".join(lines)
 
 
+def read_chat_json(response):
+    try:
+        return json.load(response)
+    except (json.JSONDecodeError, UnicodeError) as exc:
+        raise ModelDecodeError("会話モデルの JSON 応答を読み取れませんでした。") from exc
+
+
 def read_chat_stream(response, ollama, on_text):
     mime = response.headers.get_content_type()
     if mime == "application/json" and not ollama:
-        return json.load(response)  # Some compatible servers only return a complete message.
+        return read_chat_json(response)  # Some compatible servers only return a complete message.
     log = model_log.current.get()
     last_text = ""
     parse_error = None
@@ -254,8 +265,8 @@ def parse_stream_events(response, ollama, on_text):
                 part = choices[0].get("delta", {}).get("content")
                 finish_reason = choices[0].get("finish_reason")
                 finished = finish_reason is not None
-        except (ValueError, AttributeError, TypeError, KeyError) as exc:
-            raise EngineError("会話モデルのストリームを読み取れませんでした。") from exc
+        except (ValueError, AttributeError, TypeError, KeyError, IndexError) as exc:
+            raise ModelDecodeError("会話モデルのストリームを読み取れませんでした。") from exc
         if isinstance(part, str) and part:
             text += part
             on_text(text)
@@ -317,7 +328,7 @@ def generate_text(conf, messages, *, reasoning_effort=None, purpose="aux", on_te
     stream = on_text is not None
     finish_reason = None
     message = None
-    reader = (lambda response: read_chat_stream(response, provider == "ollama", on_text)) if stream else None
+    reader = (lambda response: read_chat_stream(response, provider == "ollama", on_text)) if stream else read_chat_json
     if provider == "comfy":
         # TextGenerateV2 requires a positive max_length. Use the connected node's maximum.
         info = request(base, "/object_info/TextGenerateV2", timeout=timeout or 15)
@@ -333,16 +344,17 @@ def generate_text(conf, messages, *, reasoning_effort=None, purpose="aux", on_te
         outputs = run(base, graph, timeout=timeout)
         if log:
             log.section("ComfyUI 会話モデルの出力", outputs)
-        result = outputs.get("3", {}).get("text", [])
+        preview = outputs.get("3") if isinstance(outputs, dict) else None
+        result = preview.get("text") if isinstance(preview, dict) else None
         if not isinstance(result, list) or not result or not isinstance(result[0], str):
-            raise EngineError("ComfyUI の PreviewAny から会話モデルのテキスト出力を取得できませんでした。")
+            raise ModelDecodeError("ComfyUI の PreviewAny から会話モデルのテキスト出力を取得できませんでした。")
         text = result[0]
     elif provider == "ollama":
         payload = {"model": model, "messages": turns, "stream": stream}
         result = request(base, "/api/chat", payload, timeout=timeout or CHAT_TIMEOUT,
                          service="Ollama", reader=reader, transcript=log)
-        message = result.get("message")
-        finish_reason = result.get("done_reason")
+        message = result.get("message") if isinstance(result, dict) else None
+        finish_reason = result.get("done_reason") if isinstance(result, dict) else None
     else:
         payload = {"messages": turns, "stream": stream}
         if model:
@@ -358,16 +370,16 @@ def generate_text(conf, messages, *, reasoning_effort=None, purpose="aux", on_te
                 apply_deepseek_reply_penalty(conf, payload)
         result = request(base, "/chat/completions", payload, timeout=timeout or CHAT_TIMEOUT,
                          key=conf["api_key"], service="会話 API", reader=reader, transcript=log)
-        choices = result.get("choices")
+        choices = result.get("choices") if isinstance(result, dict) else None
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise EngineError("会話 API の応答から返信候補（choices）を取得できませんでした。")
+            raise ModelDecodeError("会話 API の応答から返信候補（choices）を取得できませんでした。")
         message = choices[0].get("message")
         finish_reason = choices[0].get("finish_reason")
     if provider != "comfy":
         if finish_reason == "content_filter":
             raise EngineError("会話モデルのコンテンツフィルターで応答が停止しました。")
         if not isinstance(message, dict):
-            raise EngineError("会話モデルの応答にメッセージがありませんでした。")
+            raise ModelDecodeError("会話モデルの応答にメッセージがありませんでした。")
         if message.get("refusal"):
             raise EngineError("会話モデルが応答を拒否しました。")
         if message.get("tool_calls") or finish_reason in ("tool_calls", "function_call"):
@@ -379,7 +391,7 @@ def generate_text(conf, messages, *, reasoning_effort=None, purpose="aux", on_te
             text = "".join(part["text"] for part in text if isinstance(part, dict)
                            and part.get("type") in ("text", "output_text") and isinstance(part.get("text"), str))
         if text is not None and not isinstance(text, str):
-            raise EngineError("会話モデルの返信本文の形式を読み取れませんでした。")
+            raise ModelDecodeError("会話モデルの返信本文の形式を読み取れませんでした。")
     if log:
         log.section("応答本文", text)
         if finish_reason is not None:
@@ -636,7 +648,7 @@ def anima_graph(conf, prompt, width, height):
     return graph
 
 
-def render_image(conf, prompt, width, height, filenames, *, has_directions=False):
+def render_image(conf, prompt, width, height, filenames, *, has_directions=False, final_prompt=False):
     if conf["image_engine"] == "moss":
         graph = json.loads((ROOT / "workflows/snapref-moss.json").read_text(encoding="utf-8"))
         graph["4"]["inputs"]["text"] = prompt
@@ -649,7 +661,7 @@ def render_image(conf, prompt, width, height, filenames, *, has_directions=False
             # A character without a first portrait can still get one from the base MOSS model.
             graph["7"]["inputs"]["model"] = graph.pop("11")["inputs"]["model"]
     elif conf["image_engine"] == "anima":
-        if conf["anima_lora_enabled"] and conf["anima_trigger"]:
+        if not final_prompt and conf["anima_lora_enabled"] and conf["anima_trigger"]:
             trigger = conf["anima_trigger"]
             prompt = (prompt + ", " + trigger) if has_directions else (trigger + ", " + prompt)
         graph = anima_graph(conf, prompt, width, height)
@@ -733,10 +745,15 @@ def draw_portrait(conf, person, world, directions="", *, moss_refs=()):
 
 
 def draw(conf, profile, history, description, size, *, scene=(), directions="", references=None, moss_refs=()):
-    moss = conf["image_engine"] == "moss"
     refs = references
     if refs is None:
-        refs = moss_refs if moss else image_refs(profile, conf["image_engine"])
+        refs = moss_refs if conf["image_engine"] == "moss" else image_refs(profile, conf["image_engine"])
+    prompt = scene_prompt(conf, profile, history, description, scene, directions, refs)
+    return render_scene_image(conf, prompt, size, refs, has_directions=bool(directions))
+
+
+def scene_prompt(conf, profile, history, description, scene, directions, refs, *, draft=""):
+    moss = conf["image_engine"] == "moss"
     if conf["image_engine"] in ("minimax", "moss") and not refs:
         raise EngineError("キャラクター設定に参照画像を登録してください。")
     manifest = "\n".join(f"<Picture {i}> = {name}" for i, (name, _) in enumerate(refs, 1))
@@ -751,8 +768,12 @@ def draw(conf, profile, history, description, size, *, scene=(), directions="", 
         source.append("描きたい場面として選ばれた会話：\n" + transcript(scene))
     if description:
         source.append(("追加の演出指定：" if scene else "描きたい場面：") + marked_narration(description))
+    if draft:
+        source.append("現在の画像プロンプト案：\n" + draft)
     system_key = {"minimax": "image_system", "anima": "anima_system", "moss": "moss_system"}[conf["image_engine"]]
     instruction = conf[system_key] + "\n\n" + SCENE_RULE
+    if draft:
+        instruction += "\nRewrite the current draft for this scene. Preserve its requested details and style. Output the revised scene description only."
     try:
         text = compose_image_prompt(conf, instruction, "\n\n".join(source), directions)
     except EngineError as exc:
@@ -767,6 +788,11 @@ def draw(conf, profile, history, description, size, *, scene=(), directions="", 
             prompt = text + "\n" + reference_map + "\nUse the references for character traits left unspecified in the scene."
         else:
             prompt = reference_map + "\nKeep the depicted characters recognizable from their own references.\nScene: " + text
+    return prompt
+
+
+def render_scene_image(conf, prompt, size, refs, *, has_directions=False, final_prompt=False):
     width, height = {"square": (1024, 1024), "wide": (1216, 832), "tall": (832, 1216)}[size]
-    filenames = [upload_ref(conf["image_url"], ident, subfolder="" if moss else "Lunaria") for _, ident in refs]
-    return render_image(conf, prompt, width, height, filenames, has_directions=bool(directions))
+    subfolder = "" if conf["image_engine"] == "moss" else "Lunaria"
+    filenames = [upload_ref(conf["image_url"], ident, subfolder=subfolder) for _, ident in refs]
+    return render_image(conf, prompt, width, height, filenames, has_directions=has_directions, final_prompt=final_prompt)

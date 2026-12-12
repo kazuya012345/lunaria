@@ -676,6 +676,7 @@ class TimelineTest(unittest.TestCase):
         check = """
         async function checkNotebook() {
             const room = {id:'room', messages:[], profile:{name:'澪', companions:[{id:'second', name:'灯'}]}};
+            room.profile.memory = '舞台の設定を確認する。'.repeat(300);
             window.fetch = async path => ({ok:true, json:async () => path === '/api/rooms' ? [room] : room});
             localStorage.setItem('lunaria-welcome', 'done');
             const mobile = matchMedia('(max-width:920px)').matches;
@@ -687,10 +688,17 @@ class TimelineTest(unittest.TestCase):
                 if (panel.offsetWidth || expand.offsetWidth || !dialogButton.offsetWidth) throw Error('wrong mobile controls');
                 dialogButton.click();
                 if (!modal.open || modal.querySelector('[data-note-picker]').options.length !== 2) throw Error('missing mobile notebook');
+                modal.scrollTop = modal.scrollHeight;
+                if (!modal.scrollTop) throw Error('mobile notebook did not scroll');
                 return;
             }
             const chat = document.querySelector('.conversation'), originalWidth = chat.offsetWidth;
             if (!panel.offsetWidth || expand.offsetWidth || dialogButton.offsetWidth) throw Error('initial desktop state');
+            const card = $('profileCard'), headerTop = collapse.getBoundingClientRect().top;
+            card.scrollTop = card.scrollHeight;
+            if (!card.scrollTop || collapse.getBoundingClientRect().top !== headerTop ||
+                card.querySelector('[data-action="rename"]').getBoundingClientRect().bottom > innerHeight)
+                throw Error('cannot reach the end of the notebook independently');
             const picker = panel.querySelector('[data-note-picker]');
             picker.value = 'second';
             picker.dispatchEvent(new Event('change'));
